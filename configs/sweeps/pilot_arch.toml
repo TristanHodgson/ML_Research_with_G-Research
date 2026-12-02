@@ -1,0 +1,46 @@
+# Pilot, families C-G. Each group is one mechanism; severities are coarse first guesses to be
+# narrowed once the pilot shows where the "fails after a healthy stretch" band is.
+#   python scripts/sweep.py make configs/sweeps/pilot_arch.toml
+#   python scripts/sweep.py run runs/pilot_arch --gpus 0 --per-gpu 2 --only '^C-'
+name = "pilot_arch"
+base = "../base.toml"
+seeds = [0]
+
+# C: remove stabilisers (QK-norm, logit softcap), at moderate learning rates
+[[group]]
+id = "C"
+family = ["C"]
+grid = { "model.qk_norm" = [true, false], "model.logit_softcap" = [15.0, 0.0], "optim.lr_scale" = [2, 4] }
+
+# D: outlier activations: SwiGLU (equal parameters at hidden mult 8/3) and training past Chinchilla
+[[group]]
+id = "D"
+family = ["D"]
+overrides = { "model.mlp" = "swiglu", "model.mlp_hidden_mult" = 2.6667 }
+grid = { "schedule.num_steps" = [3000, 9000], "optim.lr_scale" = [1, 2] }
+
+# E: optimizer. Adam epsilon and beta2 (update spikes), no weight decay, AdamW instead of Muon
+[[group]]
+id = "E-adam"
+family = ["E"]
+overrides = { "optim.matrix_optimizer" = "adamw" }
+grid = { "optim.adamw_matrix_lr" = [0.002, 0.006, 0.02], "optim.adam_beta2" = [0.95, 0.999] }
+
+[[group]]
+id = "E-eps"
+family = ["E"]
+overrides = { "optim.lr_scale" = 2 }
+grid = { "optim.adam_eps" = [1e-6, 1e-16], "optim.weight_decay" = [0.0] }
+
+# F: initialisation scale
+[[group]]
+id = "F"
+family = ["F"]
+grid = { "model.init_scale" = [2, 4, 8], "model.zero_init_proj" = [true, false] }
+
+# G: data shocks at step 1500 (hard case: little warning expected)
+[[group]]
+id = "G"
+family = ["G"]
+overrides = { "data.shocks.steps" = [1500], "optim.lr_scale" = 2 }
+grid = { "data.shocks.kind" = ["random", "repeat_token"], "data.shocks.fraction" = [0.25, 1.0], "data.shocks.length" = [1, 20] }

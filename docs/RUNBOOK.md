@@ -1,0 +1,132 @@
+# Runbook
+
+Commands assume the repo root and an activated venv (`source .venv/bin/activate`). How to change training settings is in the [README](../README.md#3-train-a-model); every setting is in [configs/base.toml](../configs/base.toml).
+
+## 1. Local setup (laptop, CPU)
+
+```bash
+./setup.sh cpu && source .venv/bin/activate
+python -m pytest -q                   # ~1 min; -m "not slow" skips the sweep-queue test
+```
+
+## 2. GPU machine setup
+
+Pick one GPU type and keep it for the whole project ([BUDGET.md](BUDGET.md)).
+
+```bash
+git clone <repo> && cd <repo>
+./setup.sh gpu && source .venv/bin/activate   # torch 2.11 + CUDA 12.8 (driver >= 570), `kernels` for FA3 on Hopper
+export INSTAB_DATA_DIR=/workspace/data    # prepared datasets (default ~/.cache/instab)
+export INSTAB_RUNS_DIR=/workspace/runs    # run outputs (default ./runs); put both on the big disk
+python -m pytest -q -m gpu                # scaled_mm vs emulated FP8 cross-check (needs FP8 hardware)
+python -m pytest -q                       # everything else
+```
+
+If the image's `python3` is older than 3.11, use `PYTHON=python3.12 ./setup.sh gpu`. `setup.sh` installs torch first, from the PyTorch index that matches the machine. A plain `pip install torch` would fetch PyPI's default CUDA 13 build, which needs a newer driver than most rented GPUs have.
+
+## 3. Data (once per dataset, ~15–30 min, CPU-bound)
+
+```bash
+python scripts/prepare_data.py                        # climbmix: 8k vocab, 1B train + 10M val tokens
+python scripts/prepare_data.py --dataset fineweb-edu --tokenizer climbmix   # same vocab, other corpus
+python scripts/prepare_data.py --list
+```
+
+This downloads the shards, trains a BPE tokenizer on about 2B characters (or reuses one with `--tokenizer`), then tokenises into `$INSTAB_DATA_DIR/<name>/{train,val}.bin`. That folder also gets `tokenizer.pkl` and `meta.json`. Re-running is safe: downloaded shards and an existing tokenizer are reused (`--retrain-tokenizer` forces a new one). Copy the folder between machines rather than re-preparing it. A run records the data's `meta.json` in `env.json`, and a checkpoint refuses to resume on different data.
+
+## 4. Pilot: is it deterministic, and what does a run cost?
+
+```bash
+python scripts/check_determinism.py --price-per-hour 2.0     # 300 steps of configs/base.toml
+```
+
+This checks run-to-run determinism and checkpoint-replay determinism, then prints the step time and projected £ per run. **Do not start sweeps until it passes.**
+
+If it fails, narrow it down, one change at a time:
+
+1. `runtime.attn_backend=sdpa_math`. FA3 / flash backward can be non-deterministic.
+2. `runtime.compile=false`. Inductor autotuning can pick different kernels between processes.
+3. `fp8.pow2_scales=true` (the default). Non-pow2 scales use TF32 GEMMs.
+4. Check that `CUBLAS_WORKSPACE_CONFIG=:4096:8` is set *before* torch initialises CUDA. `scripts/train.py` sets it at the top.
+
+If run-to-run passes but replay fails, the cause is state not captured in the checkpoint. Look at `compare_state` output for the first differing tensor. Add the missing state to `Trainer.state_dict` and add a test variant in `tests/test_train_replay.py`.
+
+Then try the throughput with several runs per GPU:
+
+```bash
+python scripts/sweep.py make configs/sweeps/pilot_lr.toml
+python scripts/sweep.py run $INSTAB_RUNS_DIR/pilot_lr --gpus 0 --per-gpu 2 --only '^A-1'
+```
+
+## 5. Sweeps
+
+```bash
+python scripts/sweep.py list   configs/sweeps/pilot_fp8.toml     # preview run ids, no files written
+python scripts/sweep.py make   configs/sweeps/pilot_fp8.toml     # writes manifest + configs
+python scripts/sweep.py run    $INSTAB_RUNS_DIR/pilot_fp8 --gpus 0,1 --per-gpu 2 --max-hours 5
+python scripts/sweep.py status $INSTAB_RUNS_DIR/pilot_fp8
+```
+
+- **Interrupt and restart freely.** Ctrl-C, preemption and reboots are all fine. Re-running `sweep run` skips finished runs (`completed`/`stopped`), resumes interrupted ones from their last checkpoint and retries crashes (`--retry`).
+- **Use tmux.** Run `sweep run` inside `tmux`; logs are in each run's `train.log`.
+- **Long runs in chunks.** `runtime.max_steps=N` pauses a run at step N; it resumes later with `--resume`.
+- **Spec format.** See the existing specs and `instab/sweep.py`. The run ID is `<group>-<grid values>-s<seed>`. `experiment.severity` records the grid values; don't use them as features.
+
+A single run by hand:
+
+```bash
+python scripts/train.py --config configs/base.toml --run-id try1 optim.lr_scale=3 fp8.scaling=delayed
+python scripts/train.py --resume $INSTAB_RUNS_DIR/try1                    # continue
+```
+
+## 6. Labels and the dataset
+
+```bash
+python scripts/label_runs.py $INSTAB_RUNS_DIR/pilot_lr $INSTAB_RUNS_DIR/pilot_fp8 --out datasets/pilot
+python scripts/label_runs.py ... --reference --set spike_k=5           # stricter labels, use healthy curve
+```
+
+Labelling is cheap and idempotent. Re-run it whenever `labels.py` changes. See [DATASET.md](DATASET.md) for the schema.
+
+Quick look at a pilot:
+
+```python
+import pandas as pd
+r = pd.read_parquet("datasets/pilot/runs.parquet")
+r.groupby(["sweep", "family", "severity"])[["failed", "t_fail"]].agg(["mean", "min", "max"])
+```
+
+The pilot is looking for groups where `failed` is mixed or high **and** `t_fail` is late and spread out. Narrow the grids of the next sweep to those severities.
+
+## 7. Replay (dense data around a failure)
+
+```bash
+python scripts/replay.py $INSTAB_RUNS_DIR/pilot_lr/A-4-s0 --start 1400 --end 1500 --dump-dense /workspace/dense/A-4-s0
+```
+
+This retrains from the nearest checkpoint ≤ start and checks every step against the record (`--no-verify` to skip). With `--dump-dense DIR` it saves params, grads and optimizer state after every step to `DIR/dense_XXXXXX.pt`, in the same layout as the ring-buffer dump. That is about 0.7 GB per step, so keep the window short. For custom captures, call `instab.replay.replay(run_dir, start, end, hooks={...})` from Python. See `dense_dump_hook` for the hook signature.
+
+## 8. Syncing results
+
+Telemetry is small and is the dataset; checkpoints are large and only make replay cheaper.
+
+```bash
+rclone copy $INSTAB_RUNS_DIR remote:instab/runs --exclude 'checkpoints/**' --exclude 'dense/**'   # often
+rclone copy $INSTAB_RUNS_DIR remote:instab/runs --include 'checkpoints/**' --include 'dense/**'   # when runs finish
+```
+
+Before shutting a rented box down: `sweep status` should show nothing `running`, and both syncs should be done.
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+| --- | --- |
+| Every run fails in the first ~100 steps | Severity too high. The pilot wants the band where runs fail *late*. Also check `failure.loss_ceiling` isn't hit by a normal start (it defaults to ln V + 2). |
+| `crashed` with CUDA OOM | Lower `data.device_batch_size` (gradient accumulation keeps `total_batch_size`), or lower `--per-gpu`. |
+| `KeyError: unknown config key` | A typo in an override or spec. Config keys are strict on purpose. |
+| `checkpoint was produced by a different trajectory config` on resume | The config changed in a way that affects numerics. Start a new run instead. |
+| `checkpoint was trained on different data` | `data.dataset` now points at a different prepared dataset than the run started with. |
+| `no prepared dataset at ...` | Run `scripts/prepare_data.py` for that name, or check `INSTAB_DATA_DIR` (`prepare_data.py --list`). |
+| Segfault when torch and pyarrow are both imported | Seen with uv's standalone Python builds in a flatpak sandbox: pyarrow's OpenSSL loads a system PKCS#11 engine. `export OPENSSL_CONF=/dev/null` works around it; a venv from the system Python (`setup.sh`) doesn't have the problem. |
+| Many `torch._dynamo` recompiles | Expected once per FP8 layer shape; the limit is raised to 64 in `configure_compile`. |
+| Replay mismatches only on a different machine | Expected. Replay needs the same GPU type and software stack (`env.json`). |

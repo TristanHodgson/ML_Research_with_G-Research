@@ -1,0 +1,46 @@
+# Pilot, family B (FP8 scaling recipe). These failures are FP8-specific by construction.
+#   python scripts/sweep.py make configs/sweeps/pilot_fp8.toml
+name = "pilot_fp8"
+base = "../base.toml"
+seeds = [0]
+
+# Delayed scaling: the scale comes from an amax history, so it goes stale when ranges shift.
+[[group]]
+id = "B-delayed"
+family = ["B"]
+overrides = { "fp8.scaling" = "delayed" }
+grid = { "fp8.amax_history_len" = [1, 16, 256, 1024], "optim.lr_scale" = [1, 4] }
+
+# Over-scaling: a negative margin maps amax beyond the FP8 max, so the largest values saturate.
+[[group]]
+id = "B-margin"
+family = ["B"]
+grid = { "fp8.margin" = [-1, -2, -4, -6] }
+
+# Gradients in E4M3 instead of E5M2 (less range, more precision).
+[[group]]
+id = "B-e4m3grad"
+family = ["B"]
+overrides = { "fp8.bwd_format" = "e4m3" }
+grid = { "optim.lr_scale" = [1, 2, 4] }
+
+# Weights and activations in E5M2 (more range, less precision).
+[[group]]
+id = "B-e5m2fwd"
+family = ["B"]
+overrides = { "fp8.fwd_format" = "e5m2" }
+grid = { "optim.lr_scale" = [1, 2, 4] }
+
+# Output projection (lm_head) also in FP8.
+[[group]]
+id = "B-lmhead"
+family = ["B"]
+overrides = { "fp8.include" = ["transformer.h.*.attn.c_[qkv]", "transformer.h.*.attn.c_proj", "transformer.h.*.mlp.c_*", "lm_head"] }
+grid = { "optim.lr_scale" = [1, 2, 4] }
+
+# Non-power-of-two scales and finer granularity (expected to be *more* stable: useful contrast).
+[[group]]
+id = "B-gran"
+family = ["B"]
+overrides = { "optim.lr_scale" = 4 }
+grid = { "fp8.granularity" = ["tensor", "row", "block"] }

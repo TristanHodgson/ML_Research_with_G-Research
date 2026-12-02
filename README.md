@@ -1,2 +1,176 @@
 # ML_Research_with_G-Research
-Research project on predicting numerical precision in ML models. Supervised and sponsored by G-Research and hosted at Oxford Edge.
+
+Research project on predicting numerical precision in ML models. Supervised and sponsored by G-Research, hosted at Oxford Edge.
+
+## Project Plan
+
+We want to develop a way of predicting numerical instability when training Machine Learning Models (specifically LLMs) in low precision.
+
+1. Train lots of NanoChat models at low precision. We want to tune our training parameters so that a relatively large proportion of our training runs fail due to numerical instability. We will record all of the model tensors and weight updates at each epoch and the cause of the failure.
+2. We will train some classifiers to predict numerical instability $n$ steps in advance. This will be trained on the training runs from step one, using relevant statistics derived from the tensors and updates
+3. We will use this classifier to understand the reasons for failure and then develop either a simple heuristic or a much simpler model. We do this step so that our method of detecting instability is much faster to run, we hope that this means we will not increase total training time by too much.
+4. We will integrate the model from step three into an automatic wrapper in PyTorch so that numerical instability can be detected in advance and the user alerted that they may need to make adjustments.
+5. We want to build a live dashboard of training progress that shows probabilities of training instability as they appear.
+6. We want to use existing methods to mitigate detected numerical instability (e.g. loss scaling or applying rotations).
+
+The detailed plan is in [PLAN.md](PLAN.md).
+
+## Using the code
+
+`instab/` trains small nanoChat language models (about 50M parameters) in FP8 and records everything needed for step 1:
+
+- per-step statistics of every tensor, in Parquet files;
+- checkpoints that replay bit-for-bit;
+- after the fact, a label saying whether the run failed, how and when.
+
+### 1. Install (once per machine)
+
+You need Python ≥ 3.11 and nothing else.
+
+```bash
+./setup.sh cpu          # laptop: creates .venv with CPU-only PyTorch
+./setup.sh gpu          # GPU machine: PyTorch for CUDA 12.8 instead
+source .venv/bin/activate
+python -m pytest -q     # optional: ~1 minute of tests
+```
+
+`setup.sh` is just `python -m venv` plus `pip install`. It installs PyTorch from the right index for the machine, then this package.
+
+### 2. Get training data (once per dataset)
+
+```bash
+python scripts/prepare_data.py                          # ClimbMix: download, train an 8k tokenizer, tokenise 1B tokens
+python scripts/prepare_data.py --dataset fineweb-edu    # another built-in dataset
+python scripts/prepare_data.py --files my/*.jsonl --name mydata    # your own text
+python scripts/prepare_data.py --list                   # what exists and what is prepared
+```
+
+Each prepared dataset is a folder, `~/.cache/instab/<name>/` (set `INSTAB_DATA_DIR` to put them elsewhere). A run picks one with `data.dataset=<name>`.
+
+### 3. Train a model
+
+```bash
+python scripts/train.py --run-id my-run
+```
+
+This trains with the settings in [configs/base.toml](configs/base.toml) and writes everything to `runs/my-run/`.
+
+**[configs/base.toml](configs/base.toml) lists every setting, with an explanation and its default.** To change any of them, add `section.key=value` to the command:
+
+| To change... | setting | default | allowed values | e.g. |
+| --- | --- | --- | --- | --- |
+| **learning rate** (all of them, proportionally) | `optim.lr_scale` | `1` | $(0, \infty)$ | `optim.lr_scale=4` |
+| Muon learning rate (block matrices) | `optim.matrix_lr` | `0.01` | $[0, \infty)$; 0 freezes them | `optim.matrix_lr=0.02` |
+| embedding learning rate | `optim.embedding_lr` | `0.15` | $[0, \infty)$ | `optim.embedding_lr=0.3` |
+| output-layer learning rate | `optim.unembedding_lr` | `0.004` | $[0, \infty)$ | `optim.unembedding_lr=0.008` |
+| **optimiser** for the block matrices | `optim.matrix_optimizer` | `muon` | `muon`, `adamw` | `optim.matrix_optimizer=adamw` |
+| AdamW learning rate for those (when `adamw`) | `optim.adamw_matrix_lr` | `0.002` | $[0, \infty)$ | `optim.adamw_matrix_lr=0.003` |
+| weight decay (Muon; with `adamw` use `optim.adamw_matrix_wd`) | `optim.weight_decay` | `0.39` | $[0, \infty)$; 0 = off | `optim.weight_decay=0` |
+| Adam ε | `optim.adam_eps` | `1e-10` | $(0, \infty)$ | `optim.adam_eps=1e-6` |
+| Adam β₂ | `optim.adam_beta2` | `0` = nanoChat's per-group values | `0`, or $(0, 1)$ | `optim.adam_beta2=0.99` |
+| gradient clipping (max global norm) | `optim.grad_clip` | `0` = off | $[0, \infty)$ | `optim.grad_clip=1.0` |
+| z-loss (penalises large output logits) | `optim.z_loss` | `0` = off | $[0, \infty)$ | `optim.z_loss=1e-4` |
+| **how long to train**, in tokens | `schedule.train_tokens` | `0` = use `num_steps` | integer ≥ 0 | `schedule.train_tokens=200M` |
+| how long to train, in steps | `schedule.num_steps` | `3000` (= 393M tokens) | integer ≥ 1 | `schedule.num_steps=5000` |
+| learning-rate warmup | `schedule.warmup_steps` | `40` | integer ≥ 0 | `schedule.warmup_steps=200` |
+| **dataset** | `data.dataset` | `climbmix` | `climbmix`, `fineweb-edu` (built in), the `--name` of a dataset you prepared from your own files, `synthetic` (tiny test data), or a path. Prepare it first: `scripts/prepare_data.py --list` | `data.dataset=fineweb-edu` |
+| **how much unique data** (the rest repeats) | `data.subset_tokens` | `0` = all | `0`, or an integer > `device_batch_size` × `seq_len` (32,768) | `data.subset_tokens=50M` |
+| batch size (tokens per optimiser step) | `data.total_batch_size` | `131072` (2¹⁷) | a multiple of `device_batch_size` × `seq_len` (32,768) | `data.total_batch_size=2**18` |
+| sequences per micro-step (GPU memory only; same result) | `data.device_batch_size` | `32` | integer ≥ 1 such that `total_batch_size` is a multiple of it × `seq_len` | `data.device_batch_size=16` |
+| **model depth** (number of blocks; sets the size, see below) | `model.depth` | `8` | integer ≥ 1 | `model.depth=10` |
+| context length (tokens) | `model.seq_len` | `1024` | integer ≥ 16 | `model.seq_len=512` |
+| **precision** | `fp8.enabled` | `true` | `true` (FP8), `false` (plain bf16) | `fp8.enabled=false` |
+| FP8 scaling recipe | `fp8.scaling` | `current` | `current`, `delayed` (needs `fp8.granularity=tensor`) | `fp8.scaling=delayed` |
+| FP8 scale granularity | `fp8.granularity` | `tensor` | `tensor`, `row`, `block` | `fp8.granularity=row` |
+| FP8 formats (activations+weights / gradients) | `fp8.fwd_format`, `fp8.bwd_format` | `e4m3`, `e5m2` | `e4m3`, `e5m2` | `fp8.bwd_format=e4m3` |
+| FP8 headroom | `fp8.margin` | `0` | any integer; negative = deliberately saturate | `fp8.margin=-2` |
+| MLP type | `model.mlp` | `relu2` | `relu2`, `swiglu`, `gelu` | `model.mlp=swiglu` |
+| QK-norm (attention stabiliser) | `model.qk_norm` | `true` | `true`, `false` | `model.qk_norm=false` |
+| output-logit soft cap | `model.logit_softcap` | `15` | $[0, \infty)$; 0 = off | `model.logit_softcap=0` |
+| initialisation scale | `model.init_scale` | `1` | $(0, \infty)$ | `model.init_scale=3` |
+| random seed | `seed` | `0` | integer ≥ 0 | `seed=3` |
+
+The table shows the settings you are most likely to change. `python scripts/train.py --show-config` prints **every** setting with its current value and allowed values. A value outside its allowed range stops the run before it starts, with a message naming the setting.
+
+**Model size by depth** (8k vocab; width = 64 × depth, rounded up to a multiple of 128):
+
+| `model.depth` | 2 | 4 | 6 | **8** (default) | 10 | 12 | 16 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| width / heads | 128 / 1 | 256 / 2 | 384 / 3 | **512 / 4** | 640 / 5 | 768 / 6 | 1024 / 8 |
+| parameters | 3.5M | 11.5M | 26.3M | **50.3M** | 85.9M | 135M | 285M |
+| of which in FP8 blocks | 0.4M | 3.1M | 10.6M | **25.2M** | 49.2M | 84.9M | 201M |
+
+What each part of the model is, and where every recorded tensor sits in it, is explained in [docs/MODEL.md](docs/MODEL.md) (diagram: [docs/model.svg](docs/model.svg)).
+
+For example:
+
+```bash
+python scripts/train.py --run-id lr4-adamw optim.lr_scale=4 optim.matrix_optimizer=adamw schedule.train_tokens=200M
+```
+
+Numbers can be written `200M`, `1.5B`, `1e8` or `2**17`. Unknown setting names are an error, so a typo can't silently do nothing.
+
+**Check before you spend GPU time.** `--dry-run` builds everything and prints the run plan (model size, dataset, tokens, epochs, learning rates, precision) without training. Every run also prints this plan at the start:
+
+```bash
+python scripts/train.py optim.lr_scale=4 schedule.train_tokens=200M --dry-run
+python scripts/train.py --show-config        # every setting and its value
+```
+
+**Settings you reuse go in a file.** Write a small TOML file that inherits the base and sets only what differs; [configs/example.toml](configs/example.toml) is one to copy. Command-line overrides still apply on top:
+
+```bash
+python scripts/train.py --config configs/example.toml --run-id ex1 seed=1
+```
+
+**Interrupted runs** continue where they left off: `python scripts/train.py --resume runs/my-run`.
+
+### 4. Look at the results
+
+```bash
+python scripts/label_runs.py runs/my-run --out datasets/mine     # labels: failed? how? when? which tensor?
+```
+
+```python
+import pandas as pd
+from instab.dataset import load_stats
+scalars, tensors = load_stats("runs/my-run")      # per-step loss, grad norm, ...; per-tensor statistics
+pd.read_parquet("datasets/mine/runs.parquet")     # one row per run: outcome, failure mode, t_fail, ...
+```
+
+[docs/DATASET.md](docs/DATASET.md) describes every file and column.
+
+### 5. Many runs at once (sweeps)
+
+A sweep file lists groups of settings to try. [configs/sweeps/pilot_lr.toml](configs/sweeps/pilot_lr.toml) is a short, readable example.
+
+```bash
+python scripts/sweep.py list configs/sweeps/pilot_lr.toml           # preview the runs
+python scripts/sweep.py make configs/sweeps/pilot_lr.toml
+python scripts/sweep.py run runs/pilot_lr --gpus 0 --per-gpu 2 --max-hours 6   # safe to stop and restart
+python scripts/sweep.py status runs/pilot_lr
+python scripts/label_runs.py runs/pilot_lr --out datasets/pilot_lr
+```
+
+Before the first sweep on a new GPU, run `python scripts/check_determinism.py --price-per-hour 2.0`. It checks that replay is exact and measures the cost per run. See [docs/RUNBOOK.md](docs/RUNBOOK.md).
+
+### Try everything on a laptop first
+
+```bash
+python scripts/make_synthetic_data.py                                       # a tiny fake dataset
+python scripts/train.py --config configs/tiny_cpu.toml --run-id hello       # ~20 s on a CPU
+python scripts/label_runs.py runs/hello --out datasets/hello
+```
+
+## Documentation
+
+| Doc | What it covers |
+| --- | --- |
+| [configs/base.toml](configs/base.toml) | Every training setting, explained |
+| [docs/MODEL.md](docs/MODEL.md) | The model explained from scratch, with a diagram showing where every recorded tensor sits |
+| [docs/RUNBOOK.md](docs/RUNBOOK.md) | Setting up a GPU machine, the pilot, sweeps, troubleshooting |
+| [docs/DATASET.md](docs/DATASET.md) | What a run writes, the label definitions, how not to leak the answer into features |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | How the code fits together |
+| [docs/BUDGET.md](docs/BUDGET.md) | Compute and storage estimates against the £300 budget |
+| [docs/DECISIONS.md](docs/DECISIONS.md) | Engineering decisions, and where and why we differ from PLAN.md |
+| [docs/UPSTREAM.md](docs/UPSTREAM.md) | The nanoChat version we started from and what we changed |

@@ -1,0 +1,23 @@
+# An example experiment config: copy this file, change what you need, and run
+#   python scripts/train.py --config configs/example.toml --run-id my-first-run --dry-run   # check the plan
+#   python scripts/train.py --config configs/example.toml --run-id my-first-run             # train
+#
+# Only settings that differ from configs/base.toml go here; base.toml lists every setting with
+# an explanation. Anything here can still be overridden on the command line (e.g. optim.lr_scale=8).
+inherit = "base.toml"
+
+[optim]
+lr_scale = 4.0                  # 4x every learning rate
+matrix_optimizer = "adamw"      # AdamW instead of Muon for the block matrices
+adamw_matrix_lr = 0.003
+
+[schedule]
+train_tokens = "200M"           # train on 200M tokens (num_steps is worked out from this)
+warmup_steps = 100
+
+[data]
+dataset = "climbmix"            # a dataset prepared with scripts/prepare_data.py
+subset_tokens = "50M"           # but only the first 50M tokens of it (so ~4 epochs)
+
+[fp8]
+scaling = "delayed"             # FP8 scale from a history of maxima instead of the current one

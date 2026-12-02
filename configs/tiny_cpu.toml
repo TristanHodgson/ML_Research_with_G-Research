@@ -1,0 +1,31 @@
+# A tiny model that trains in seconds on a laptop CPU. For smoke tests and debugging only.
+#   python scripts/make_synthetic_data.py          # writes $INSTAB_DATA_DIR/synthetic
+#   python scripts/train.py --config configs/tiny_cpu.toml --run-id hello
+inherit = "base.toml"
+
+[model]
+depth = 2
+head_dim = 64
+seq_len = 64
+
+[data]
+dataset = "synthetic"       # = $INSTAB_DATA_DIR/synthetic, made by scripts/make_synthetic_data.py
+device_batch_size = 8
+total_batch_size = 1024
+
+[schedule]
+num_steps = 200
+warmup_steps = 10
+
+[checkpoint]
+every = 50
+ring_size = 2
+
+[failure]
+divergence_patience = 30
+
+[runtime]
+device = "cpu"
+eval_every = 50
+eval_tokens = 4096
+log_every = 10

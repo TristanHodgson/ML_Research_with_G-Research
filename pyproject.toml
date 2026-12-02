@@ -1,0 +1,38 @@
+[project]
+name = "instab"
+version = "0.1.0"
+description = "Predicting low-precision (FP8) LLM training instability: nanoChat-based run generator, telemetry and labels"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "pyarrow>=21.0",
+    "torch==2.11.0",                # installed by setup.sh from the PyTorch index (cpu or cu128)
+    # data preparation only (tokenizer training + tokenisation)
+    "rustbpe>=0.1.0",
+    "tiktoken>=0.11.0",
+    "requests>=2.32",
+    "filelock>=3.19",
+    "psutil>=7.1",
+    "pandas>=2.2",
+]
+
+[project.optional-dependencies]
+# Install with ./setup.sh cpu|gpu, which installs torch from the right index first.
+dev = ["pytest>=8.0"]
+analysis = ["matplotlib>=3.10"]
+gpu = ["kernels>=0.11.7"]          # FlashAttention-3 kernels on Hopper (optional; SDPA is the fallback)
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["instab"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "slow: slower end-to-end tests (deselect with '-m \"not slow\"')",
+    "gpu: needs a CUDA GPU",
+]

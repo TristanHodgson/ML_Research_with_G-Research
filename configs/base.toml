@@ -1,0 +1,163 @@
+# ============================================================================================
+# Base run configuration. THIS FILE LISTS EVERY SETTING, with its default value.
+#
+# To change a setting for one run, don't edit this file; either
+#   * override it on the command line:   python scripts/train.py optim.lr_scale=4 schedule.train_tokens=100M
+#   * or write your own small TOML file that starts with  inherit = "base.toml"  and sets only what
+#     differs (see configs/example.toml), then:  python scripts/train.py --config configs/my.toml
+#
+# Check what a run will do before training it:  python scripts/train.py <overrides> --dry-run
+# Numbers may be written as 3000, 1e8, 100M, 1.5B or 2**17.
+# Settings marked [family X] are the knobs used to provoke failure family X (PLAN.md, Phase 1).
+#
+# Keep this file identical to the defaults in instab/config.py (tests/test_config.py checks it).
+# ============================================================================================
+
+run_id = ""                 # run directory name; usually given with --run-id ("" = timestamp)
+seed = 0                    # model initialisation seed (and data order, unless data.seed is set)
+runs_dir = ""               # where run directories go ("" = $INSTAB_RUNS_DIR, else ./runs)
+
+# --------------------------------------------------------------------------------------------
+[model]
+# Size. width = depth * aspect_ratio (rounded up to a multiple of head_dim); heads = width / head_dim.
+# depth 8 -> width 512, 4 heads, 50.3M parameters with the 8k vocab (25.2M in FP8 blocks).
+depth = 8
+aspect_ratio = 64
+head_dim = 128
+n_kv_head = 0               # grouped-query attention: number of k/v heads (0 = same as query heads)
+seq_len = 1024              # context length in tokens
+window_pattern = "L"        # per-layer attention windows, cycled: L = full context, S = quarter (slow without FA3)
+vocab_size = 0              # 0 = the prepared dataset's vocab (set by scripts/prepare_data.py --vocab-size)
+
+# Architecture [families C, D]
+mlp = "relu2"               # relu2 (nanoChat) | swiglu | gelu
+mlp_hidden_mult = 4.0       # MLP hidden width = mult * width (use ~2.67 with swiglu for equal parameters)
+qk_norm = true              # RMS-normalise queries and keys (stops attention-logit growth)       [C]
+qk_scale = 1.2              # scale applied to q and k after QK-norm
+logit_softcap = 15.0        # tanh cap on output logits; 0 = off                                  [C]
+value_embeds = true         # nanoChat value embeddings on alternating layers
+smear = true                # nanoChat previous-token gate
+backout = true              # nanoChat mid-layer residual subtraction before the head
+
+# Initialisation [family F]
+init_scale = 1.0            # multiplies the init std of all block matrices
+embed_init_std = 0.8
+lm_head_init_std = 0.001
+zero_init_proj = true       # zero-initialise the attention and MLP output projections (nanoChat)
+proj_init_scale = 1.0       # their init scale when zero_init_proj = false
+
+# --------------------------------------------------------------------------------------------
+[fp8]
+# Which matmuls run in (emulated) FP8 and how they are scaled [family B].
+enabled = true              # false = plain bf16 run (the "twin" of an FP8 run)
+backend = "emulated"        # emulated (any GPU/CPU, every recipe) | scaled_mm (real FP8 GEMMs; Ada/Hopper/Blackwell)
+fwd_format = "e4m3"         # activations and weights: e4m3 | e5m2
+bwd_format = "e5m2"         # gradients: e4m3 | e5m2
+scaling = "current"         # current (scale from this tensor's max) | delayed (from a history of maxima)
+amax_history_len = 16       # delayed scaling: history length
+amax_compute = "max"        # delayed scaling: max | most_recent
+granularity = "tensor"      # one scale per tensor | row | block
+block_size = 32             # granularity = "block": elements per scale (MX-style)
+pow2_scales = true          # round scales down to powers of two
+margin = 0                  # scale = fp8_max / (amax * 2**margin); negative = deliberate saturation
+include = ["transformer.h.*.attn.c_[qkv]", "transformer.h.*.attn.c_proj", "transformer.h.*.mlp.c_*"]  # add "lm_head" for an FP8 head
+exclude = []
+fast_accum = false          # scaled_mm backend only
+
+# --------------------------------------------------------------------------------------------
+[optim]
+# Optimiser and learning rates [families A, E]. Defaults are nanoChat's, adjusted for our batch size.
+matrix_optimizer = "muon"   # optimiser for the 2D block matrices: muon | adamw
+lr_scale = 1.0              # multiplies EVERY learning rate below: the simplest way to change the LR    [A]
+matrix_lr = 0.01            # Muon learning rate (block matrices)
+embedding_lr = 0.15         # AdamW, token and value embeddings
+unembedding_lr = 0.004      # AdamW, lm_head
+scalar_lr = 0.25            # AdamW, per-layer scalars
+weight_decay = 0.39         # Muon (cautious) weight decay; 0 = off                                   [E]
+adam_eps = 1e-10            #                                                                          [E]
+adam_beta1 = 0.0            # 0 = nanoChat's per-group values (0.8 / 0.96); anything else overrides all groups
+adam_beta2 = 0.0            # 0 = nanoChat's per-group values (0.95 .. 0.995); anything else overrides  [E]
+adamw_matrix_lr = 0.002     # block-matrix learning rate when matrix_optimizer = "adamw"
+adamw_matrix_wd = 0.1       # block-matrix weight decay when matrix_optimizer = "adamw"
+muon_beta2 = 0.9            # Muon's second-moment (NorMuon) decay
+grad_clip = 0.0             # clip the global gradient norm; 0 = off                                  [C]
+z_loss = 0.0                # z-loss coefficient (penalises large output logits); 0 = off             [C]
+
+# --------------------------------------------------------------------------------------------
+[schedule]
+# How long to train. Set num_steps OR train_tokens (if train_tokens > 0 it wins).
+# Tokens trained = num_steps * data.total_batch_size  (default 3000 * 131072 = 393M).
+num_steps = 3000
+train_tokens = 0            # e.g. 100M: num_steps becomes ceil(train_tokens / total_batch_size)
+warmup_steps = 40           # linear LR warmup                                                         [A]
+warmdown_ratio = 0.65       # final fraction of training over which the LR decays linearly ...
+final_lr_frac = 0.05        # ... down to this fraction of the peak
+weight_decay_schedule = "cosine"   # cosine | constant
+
+# --------------------------------------------------------------------------------------------
+[data]
+dataset = "climbmix"        # name of a dataset made by scripts/prepare_data.py (a folder in $INSTAB_DATA_DIR),
+                            # or a path to one. Prepare others with: python scripts/prepare_data.py --dataset NAME
+subset_tokens = 0           # use only the first N tokens of the training data (0 = all); the data then repeats
+device_batch_size = 32      # sequences per micro-step (lower it if you run out of GPU memory; results unchanged)
+total_batch_size = 131072   # tokens per optimiser step (2**17); a multiple of device_batch_size * seq_len.
+                            # The [optim] defaults are tuned for this size: if you change it, revisit the LRs.
+seed = -1                   # data-order seed; -1 = use the run seed
+
+[data.shocks]
+# Data shocks [family G]: corrupt batches at given steps.
+steps = []                  # e.g. [1500]
+kind = "random"             # random tokens | repeat_token | repeat_seq
+fraction = 1.0              # fraction of the batch's sequences that are corrupted
+length = 1                  # consecutive steps per shock
+
+# --------------------------------------------------------------------------------------------
+[telemetry]
+# Per-step statistics written to stats/*.parquet (the dataset). Does not change training numerics.
+enabled = true
+every = 1                   # tensor statistics every N steps (scalars are always every step)
+activations = true          # inputs to every FP8 matmul (and their gradients)
+params = true               # weights, gradients, updates, optimiser state
+residual = true             # residual stream after each block
+attention = true            # max attention logit and entropy
+attention_rows = 1          # batch rows used for the attention statistics
+
+# --------------------------------------------------------------------------------------------
+[checkpoint]
+every = 100                 # full checkpoint every N steps (for replay and resume)
+retention = "failure_window"   # failure_window | all  (applied when the run ends; ~360 MB per checkpoint)
+keep_every = 1000           # failure_window: keep step 0, the last step, multiples of this ...
+pre_failure_window = 500    # ... and every checkpoint in this many steps before a failure
+ring_size = 4               # keep the last N full states in memory; written to dense/ if the run hits NaN
+ring_every = 1
+ring_grads = true
+ring_optimizer = true
+
+# --------------------------------------------------------------------------------------------
+[failure]
+# When to STOP a failing run early (saves GPU time). Labels are computed afterwards, separately.
+divergence_delta = 1.5      # stop if the smoothed loss stays this many nats above its minimum ...
+divergence_patience = 200   # ... for this many steps
+loss_ceiling = 0.0          # stop at once if the smoothed loss exceeds this (0 = ln(vocab) + 2)
+post_failure_steps = 0      # keep training this many steps after a stop condition
+min_steps = 0               # never stop for divergence before this step
+
+# --------------------------------------------------------------------------------------------
+[runtime]
+device = ""                 # cuda | cpu | mps ("" = auto)
+deterministic = true        # bitwise-reproducible kernels (needed for replay)
+compile = true              # torch.compile the fused kernels (CUDA only)
+attn_backend = "auto"       # auto | fa3 | sdpa_flash | sdpa_math | sdpa
+eval_every = 250            # validation loss every N steps (-1 = off)
+eval_tokens = 1048576
+log_every = 10              # console log interval
+max_steps = 0               # stop (pause) after this many steps without changing the schedule; 0 = off
+
+# --------------------------------------------------------------------------------------------
+[experiment]
+# Metadata for analysis only (filled in by the sweep runner). Never a predictor input.
+family = []
+severity = {}
+sweep = ""
+notes = ""
+tags = []

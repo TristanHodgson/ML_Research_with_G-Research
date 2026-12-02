@@ -218,3 +218,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Project outputs (large; synced to object storage, never committed)
+runs/
+datasets/
+*.pt
+
+CLAUDE.md

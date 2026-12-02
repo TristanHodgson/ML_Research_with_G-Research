@@ -1,0 +1,311 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1520" height="1660" viewBox="0 0 1520 1660">
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1F1F1F"/></marker></defs>
+<rect x="0" y="0" width="1520" height="1660" rx="0" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="1.5"/>
+<text x="30" y="38" font-family="Helvetica, Arial, sans-serif" font-size="24" font-weight="bold" fill="#1F1F1F" text-anchor="start" >The model, and where every recorded tensor lives</text>
+<text x="30" y="62" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#555555" text-anchor="start" >nanoChat GPT as implemented in instab/model.py. Sizes are for the default config: depth 8, width 512, 4 attention heads of 128, MLP width 2048, vocab 8192, context T = 1024 tokens.</text>
+<text x="30" y="80" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#555555" text-anchor="start" >Read top to bottom: this is the forward pass for one sequence of T tokens. Teal tags mark what the telemetry records, labelled with their 'kind'.</text>
+<rect x="40" y="100" width="470" height="52" rx="8" fill="#F2F2F2" stroke="#8C8C8C" stroke-width="1.5"/>
+<text x="50" y="119" font-family="Helvetica, Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#1F1F1F" text-anchor="start" >Input: token ids  [T]</text>
+<text x="50" y="135" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >text is cut into sub-word pieces ('tokens'); each is an integer id &lt; 8192</text>
+<line x1="120" y1="152" x2="120" y2="172" stroke="#1F1F1F" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="40" y="172" width="470" height="66" rx="8" fill="#DDEBFA" stroke="#2F6DB5" stroke-width="1.5"/>
+<text x="50" y="191" font-family="Helvetica, Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#1F1F1F" text-anchor="start" >Token embedding (lookup table)</text>
+<text x="50" y="207" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >each id picks one learned row: T vectors of width 512</text>
+<text x="50" y="222" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >transformer.wte.weight  [8192 x 512]</text>
+<line x1="120" y1="238" x2="120" y2="258" stroke="#1F1F1F" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="40" y="258" width="470" height="82" rx="8" fill="#EEE5F8" stroke="#7A4BB0" stroke-width="1.5"/>
+<text x="50" y="277" font-family="Helvetica, Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#1F1F1F" text-anchor="start" >RMSNorm, then smear</text>
+<text x="50" y="293" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >normalise each vector to unit size; then add a little of the</text>
+<text x="50" y="309" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >previous token's vector to each token (a learned, gated amount)</text>
+<text x="50" y="324" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >smear_gate.weight [1 x 24]   smear_lambda [1]</text>
+<line x1="120" y1="340" x2="120" y2="372" stroke="#1F1F1F" stroke-width="1.6" marker-end="url(#arrow)"/>
+<text x="134" y="362" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >x  (this is x0; kept for every block)</text>
+<rect x="26" y="372" width="844" height="900" rx="12" fill="#FAFAFA" stroke="#444444" stroke-width="1.6" stroke-dasharray="7 5"/><line x1="120" y1="372" x2="120" y2="1272" stroke="#2B2B2B" stroke-width="5"/>
+<text x="136" y="396" font-family="Helvetica, Arial, sans-serif" font-size="15" font-weight="bold" fill="#1F1F1F" text-anchor="start" >Block i   (repeated depth = 8 times: i = 0, 1, ..., 7; tensor names transformer.h.i.*)</text>
+<text x="136" y="414" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >Same structure in every block, own weights. Thick line = the residual stream: each block reads it and adds its result back.</text>
+<rect x="50" y="436" width="660" height="44" rx="8" fill="#EEE5F8" stroke="#7A4BB0" stroke-width="1.5"/>
+<text x="60" y="454" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="bold" fill="#1F1F1F" text-anchor="start" >Mix in x0:   x  &lt;-  resid_lambdas[i] * x  +  x0_lambdas[i] * x0</text>
+<text x="60" y="471" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >resid_lambdas [depth]   x0_lambdas [depth]   (one learned number per block each)</text>
+<text x="190" y="502" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="bold" fill="#D9731F" text-anchor="start" >ATTENTION: each token gathers information from earlier tokens</text>
+<path d="M120,524 H190" fill="none" stroke="#1F1F1F" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="190" y="510" width="100" height="30" rx="8" fill="#F2F2F2" stroke="#8C8C8C" stroke-width="1.5"/>
+<text x="200" y="529" font-family="Helvetica, Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#1F1F1F" text-anchor="start" >RMSNorm</text>
+<rect x="190" y="560" width="215" height="70" rx="8" fill="#FDE8D4" stroke="#D9731F" stroke-width="1.5"/>
+<text x="200" y="579" font-family="Helvetica, Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#1F1F1F" text-anchor="start" >c_q  (FP8 linear 512 -&gt; 512)</text>
+<text x="200" y="595" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >query: what am I looking for?</text>
+<text x="200" y="610" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >transformer.h.i.attn.c_q</text>
+<rect x="192" y="634" width="52" height="18" rx="9" fill="#0E7C72"/>
+<text x="198" y="647" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="start" >act_in</text>
+<rect x="249.26" y="634" width="32" height="18" rx="9" fill="#0E7C72"/>
+<text x="255.26" y="647" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="start" >w_q</text>
+<rect x="286.39" y="634" width="66" height="18" rx="9" fill="#0E7C72"/>
+<text x="292.39" y="647" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="start" >grad_out</text>
+<rect x="415" y="560" width="215" height="70" rx="8" fill="#FDE8D4" stroke="#D9731F" stroke-width="1.5"/>
+<text x="425" y="579" font-family="Helvetica, Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#1F1F1F" text-anchor="start" >c_k  (FP8 linear 512 -&gt; 512)</text>
+<text x="425" y="595" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >key: what do I contain?</text>
+<text x="425" y="610" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >transformer.h.i.attn.c_k</text>
+<rect x="417" y="634" width="52" height="18" rx="9" fill="#0E7C72"/>
+<text x="423" y="647" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="start" >act_in</text>
+<rect x="474.26" y="634" width="32" height="18" rx="9" fill="#0E7C72"/>
+<text x="480.26" y="647" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="start" >w_q</text>
+<rect x="511.39" y="634" width="66" height="18" rx="9" fill="#0E7C72"/>
+<text x="517.39" y="647" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="start" >grad_out</text>
+<rect x="640" y="560" width="215" height="70" rx="8" fill="#FDE8D4" stroke="#D9731F" stroke-width="1.5"/>
+<text x="650" y="579" font-family="Helvetica, Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#1F1F1F" text-anchor="start" >c_v  (FP8 linear 512 -&gt; 512)</text>
+<text x="650" y="595" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >value: what do I pass on?</text>
+<text x="650" y="610" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >transformer.h.i.attn.c_v</text>
+<rect x="642" y="634" width="52" height="18" rx="9" fill="#0E7C72"/>
+<text x="648" y="647" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="start" >act_in</text>
+<rect x="699.26" y="634" width="32" height="18" rx="9" fill="#0E7C72"/>
+<text x="705.26" y="647" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="start" >w_q</text>
+<rect x="736.39" y="634" width="66" height="18" rx="9" fill="#0E7C72"/>
+<text x="742.39" y="647" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="start" >grad_out</text>
+<path d="M240,540 V560" fill="none" stroke="#1F1F1F" stroke-width="1.6" marker-end="url(#arrow)"/>
+<path d="M240,550 H465 V560" fill="none" stroke="#1F1F1F" stroke-width="1.6" marker-end="url(#arrow)"/>
+<path d="M465,550 H690 V560" fill="none" stroke="#1F1F1F" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="640" y="664" width="215" height="128" rx="8" fill="#EEE5F8" stroke="#7A4BB0" stroke-width="1.5"/>
+<text x="650" y="683" font-family="Helvetica, Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#1F1F1F" text-anchor="start" >+ value embedding</text>
+<text x="650" y="699" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >blocks 1, 3, 5, 7 only: a second token</text>
+<text x="650" y="715" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >lookup, gated, added to v</text>
+<text x="650" y="730" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >value_embeds.i.weight</text>
+<text x="650" y="745" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >  [8192 x 512]</text>
+<text x="650" y="760" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >transformer.h.i.attn</text>
+<text x="650" y="775" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >  .ve_gate.weight [4 x 12]</text>
+<line x1="747" y1="654" x2="747" y2="664" stroke="#1F1F1F" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="190" y="664" width="420" height="66" rx="8" fill="#F2F2F2" stroke="#8C8C8C" stroke-width="1.5"/>
+<text x="200" y="683" font-family="Helvetica, Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#1F1F1F" text-anchor="start" >Rotary position encoding, then QK-norm</text>
+<text x="200" y="699" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >q and k are rotated by an angle set by the token's position,</text>
+<text x="200" y="715" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >then normalised and scaled by 1.2 (stops scores growing)</text>
+<line x1="290" y1="654" x2="290" y2="664" stroke="#1F1F1F" stroke-width="1.6" marker-end="url(#arrow)"/>
+<line x1="505" y1="654" x2="505" y2="664" stroke="#1F1F1F" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="190" y="808" width="665" height="70" rx="8" fill="#F2F2F2" stroke="#8C8C8C" stroke-width="1.5"/>
+<text x="200" y="827" font-family="Helvetica, Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#1F1F1F" text-anchor="start" >Attention, separately in each of the 4 heads (128 numbers each)</text>
+<text x="200" y="843" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >score = q . k / sqrt(128) for every earlier token (later ones are masked out); softmax turns</text>
+<text x="200" y="859" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >scores into weights summing to 1; output = weighted sum of the earlier tokens' v vectors</text>
+<rect x="490" y="882" width="294" height="18" rx="9" fill="#0E7C72"/>
+<text x="496" y="895" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="start" >attn.i  -&gt; kind attn  (max score, entropy)</text>
+<line x1="400" y1="730" x2="400" y2="808" stroke="#1F1F1F" stroke-width="1.6" marker-end="url(#arrow)"/>
+<line x1="747" y1="792" x2="747" y2="808" stroke="#1F1F1F" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="190" y="912" width="270" height="70" rx="8" fill="#FDE8D4" stroke="#D9731F" stroke-width="1.5"/>
+<text x="200" y="931" font-family="Helvetica, Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#1F1F1F" text-anchor="start" >c_proj  (FP8 linear 512 -&gt; 512)</text>
+<text x="200" y="947" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >merges the heads' outputs</text>
+<text x="200" y="962" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >transformer.h.i.attn.c_proj</text>
+<rect x="192" y="986" width="52" height="18" rx="9" fill="#0E7C72"/>
+<text x="198" y="999" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="start" >act_in</text>
+<rect x="249.26" y="986" width="32" height="18" rx="9" fill="#0E7C72"/>
+<text x="255.26" y="999" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="start" >w_q</text>
+<rect x="286.39" y="986" width="66" height="18" rx="9" fill="#0E7C72"/>
+<text x="292.39" y="999" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="start" >grad_out</text>
+<line x1="325" y1="878" x2="325" y2="912" stroke="#1F1F1F" stroke-width="1.6" marker-end="url(#arrow)"/>
+<path d="M470,947 H490 V1024 H133" fill="none" stroke="#1F1F1F" stroke-width="1.6" marker-end="url(#arrow)"/>
+<circle cx="120" cy="1024" r="11" fill="#FFFFFF" stroke="#2B2B2B" stroke-width="2"/>
+<text x="120" y="1029.5" font-family="Helvetica, Arial, sans-serif" font-size="18" font-weight="bold" fill="#1F1F1F" text-anchor="middle" >+</text>
+<text x="190" y="1064" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="bold" fill="#D9731F" text-anchor="start" >MLP: processes each token on its own (no mixing between tokens)</text>
+<path d="M120,1104 H190" fill="none" stroke="#1F1F1F" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="190" y="1088" width="100" height="30" rx="8" fill="#F2F2F2" stroke="#8C8C8C" stroke-width="1.5"/>
+<text x="200" y="1107" font-family="Helvetica, Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#1F1F1F" text-anchor="start" >RMSNorm</text>
+<rect x="305" y="1078" width="205" height="70" rx="8" fill="#FDE8D4" stroke="#D9731F" stroke-width="1.5"/>
+<text x="315" y="1097" font-family="Helvetica, Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#1F1F1F" text-anchor="start" >c_fc  (FP8, 512 -&gt; 2048)</text>
+<text x="315" y="1113" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >'up' projection</text>
+<text x="315" y="1128" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >transformer.h.i.mlp.c_fc</text>
+<rect x="307" y="1152" width="52" height="18" rx="9" fill="#0E7C72"/>
+<text x="313" y="1165" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="start" >act_in</text>
+<rect x="364.26" y="1152" width="32" height="18" rx="9" fill="#0E7C72"/>
+<text x="370.26" y="1165" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="start" >w_q</text>
+<rect x="401.39" y="1152" width="66" height="18" rx="9" fill="#0E7C72"/>
+<text x="407.39" y="1165" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="start" >grad_out</text>
+<line x1="290" y1="1103" x2="305" y2="1103" stroke="#1F1F1F" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="528" y="1090" width="76" height="46" rx="8" fill="#F2F2F2" stroke="#8C8C8C" stroke-width="1.5"/>
+<text x="538" y="1109" font-family="Helvetica, Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#1F1F1F" text-anchor="start" >relu²</text>
+<text x="538" y="1125" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >max(0,x)²</text>
+<line x1="510" y1="1103" x2="528" y2="1103" stroke="#1F1F1F" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="622" y="1078" width="220" height="70" rx="8" fill="#FDE8D4" stroke="#D9731F" stroke-width="1.5"/>
+<text x="632" y="1097" font-family="Helvetica, Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#1F1F1F" text-anchor="start" >c_proj  (FP8, 2048 -&gt; 512)</text>
+<text x="632" y="1113" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >'down' projection</text>
+<text x="632" y="1128" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >transformer.h.i.mlp.c_proj</text>
+<rect x="624" y="1152" width="52" height="18" rx="9" fill="#0E7C72"/>
+<text x="630" y="1165" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="start" >act_in</text>
+<rect x="681.26" y="1152" width="32" height="18" rx="9" fill="#0E7C72"/>
+<text x="687.26" y="1165" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="start" >w_q</text>
+<rect x="718.39" y="1152" width="66" height="18" rx="9" fill="#0E7C72"/>
+<text x="724.39" y="1165" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="start" >grad_out</text>
+<line x1="604" y1="1103" x2="622" y2="1103" stroke="#1F1F1F" stroke-width="1.6" marker-end="url(#arrow)"/>
+<path d="M842,1113 H858 V1198 H133" fill="none" stroke="#1F1F1F" stroke-width="1.6" marker-end="url(#arrow)"/>
+<circle cx="120" cy="1198" r="11" fill="#FFFFFF" stroke="#2B2B2B" stroke-width="2"/>
+<text x="120" y="1203.5" font-family="Helvetica, Arial, sans-serif" font-size="18" font-weight="bold" fill="#1F1F1F" text-anchor="middle" >+</text>
+<rect x="134" y="1221" width="348" height="18" rx="9" fill="#0E7C72"/>
+<text x="140" y="1234" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="start" >resid.i  -&gt; kind resid  (the stream after block i)</text>
+<text x="134" y="1256" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >After block depth/2 (= block 4) a copy of the stream is kept as x_backout.</text>
+<line x1="120" y1="1272" x2="120" y2="1294" stroke="#1F1F1F" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="40" y="1294" width="470" height="64" rx="8" fill="#EEE5F8" stroke="#7A4BB0" stroke-width="1.5"/>
+<text x="50" y="1313" font-family="Helvetica, Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#1F1F1F" text-anchor="start" >Backout, then RMSNorm</text>
+<text x="50" y="1329" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >x &lt;- x - backout_lambda * x_backout  (subtract part of the mid-network state)</text>
+<text x="50" y="1344" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >backout_lambda [1]</text>
+<line x1="120" y1="1358" x2="120" y2="1378" stroke="#1F1F1F" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="40" y="1378" width="470" height="82" rx="8" fill="#DDEBFA" stroke="#2F6DB5" stroke-width="1.5"/>
+<text x="50" y="1397" font-family="Helvetica, Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#1F1F1F" text-anchor="start" >lm_head: output layer (512 -&gt; 8192)</text>
+<text x="50" y="1413" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >a score (logit) for every possible next token. bf16, not FP8,</text>
+<text x="50" y="1429" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >unless fp8.include lists "lm_head" (failure family B)</text>
+<text x="50" y="1444" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >lm_head.weight  [8192 x 512]</text>
+<rect x="300" y="1462" width="99" height="18" rx="9" fill="#FFFFFF" stroke="#0E7C72" stroke-width="1.4" stroke-dasharray="3 2"/>
+<text x="306" y="1475" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#0E7C72" text-anchor="start" >logits_absmax</text>
+<rect x="404.23" y="1462" width="79" height="18" rx="9" fill="#FFFFFF" stroke="#0E7C72" stroke-width="1.4" stroke-dasharray="3 2"/>
+<text x="410.23" y="1475" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#0E7C72" text-anchor="start" >logits_rms</text>
+<line x1="120" y1="1460" x2="120" y2="1488" stroke="#1F1F1F" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="40" y="1488" width="470" height="46" rx="8" fill="#F2F2F2" stroke="#8C8C8C" stroke-width="1.5"/>
+<text x="50" y="1507" font-family="Helvetica, Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#1F1F1F" text-anchor="start" >Soft cap: logits &lt;- 15 * tanh(logits / 15)</text>
+<text x="50" y="1523" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >keeps every score within (-15, 15)</text>
+<line x1="120" y1="1534" x2="120" y2="1554" stroke="#1F1F1F" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="40" y="1554" width="470" height="64" rx="8" fill="#F2F2F2" stroke="#8C8C8C" stroke-width="1.5"/>
+<text x="50" y="1573" font-family="Helvetica, Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#1F1F1F" text-anchor="start" >Loss: cross-entropy with the actual next token</text>
+<text x="50" y="1589" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >small when the model gave the right next token a high probability;</text>
+<text x="50" y="1605" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >averaged over all T tokens</text>
+<rect x="48" y="1622" width="39" height="18" rx="9" fill="#FFFFFF" stroke="#0E7C72" stroke-width="1.4" stroke-dasharray="3 2"/>
+<text x="54" y="1635" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#0E7C72" text-anchor="start" >loss</text>
+<rect x="91.84" y="1622" width="46" height="18" rx="9" fill="#FFFFFF" stroke="#0E7C72" stroke-width="1.4" stroke-dasharray="3 2"/>
+<text x="97.84" y="1635" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#0E7C72" text-anchor="start" >z_max</text>
+<rect x="142.39" y="1622" width="52" height="18" rx="9" fill="#FFFFFF" stroke="#0E7C72" stroke-width="1.4" stroke-dasharray="3 2"/>
+<text x="148.39" y="1635" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#0E7C72" text-anchor="start" >z_mean</text>
+<rect x="530" y="1294" width="330" height="276" rx="8" fill="#F2F2F2" stroke="#8C8C8C" stroke-width="1.5"/>
+<text x="540" y="1313" font-family="Helvetica, Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#1F1F1F" text-anchor="start" >Then, every training step:</text>
+<text x="540" y="1329" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >1. Forward pass (this page, top to bottom)</text>
+<text x="540" y="1345" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >   gives the loss.</text>
+<text x="540" y="1361" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >2. Backward pass (bottom to top): the gradient</text>
+<text x="540" y="1377" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >   of the loss flows back through every layer.</text>
+<text x="540" y="1393" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >   Each FP8 layer rounds its incoming gradient</text>
+<text x="540" y="1409" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >   to FP8: recorded as grad_out, from block 7</text>
+<text x="540" y="1425" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >   back to block 0.</text>
+<text x="540" y="1441" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >3. Optimiser step: every parameter is changed</text>
+<text x="540" y="1457" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >   a little to lower the loss. Recorded per</text>
+<text x="540" y="1473" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >   parameter as weight, grad, update, opt_m,</text>
+<text x="540" y="1489" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >   opt_v (see right).</text>
+<text x="540" y="1505" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >A NaN/Inf anywhere shows up as nonfinite &gt; 0;</text>
+<text x="540" y="1521" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >the first such row in execution order (idx)</text>
+<text x="540" y="1537" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >is where the failure started.</text>
+<rect x="900" y="100" width="590" height="236" rx="10" fill="#FFFFFF" stroke="#BBBBBB" stroke-width="1.5"/>
+<text x="914" y="124" font-family="Helvetica, Arial, sans-serif" font-size="15" font-weight="bold" fill="#1F1F1F" text-anchor="start" >New to transformers? The idea in five lines</text>
+<text x="914" y="141" font-family="Helvetica, Arial, sans-serif" font-size="12.5" font-weight="normal" fill="#1F1F1F" text-anchor="start" >1. Text is split into tokens; each token becomes a vector of 512</text>
+<text x="914" y="158" font-family="Helvetica, Arial, sans-serif" font-size="12.5" font-weight="normal" fill="#1F1F1F" text-anchor="start" >   numbers (its embedding).</text>
+<text x="914" y="175" font-family="Helvetica, Arial, sans-serif" font-size="12.5" font-weight="normal" fill="#1F1F1F" text-anchor="start" >2. These vectors flow down the residual stream through 8 identical</text>
+<text x="914" y="192" font-family="Helvetica, Arial, sans-serif" font-size="12.5" font-weight="normal" fill="#1F1F1F" text-anchor="start" >   blocks. Each block reads the stream and adds a correction to it.</text>
+<text x="914" y="209" font-family="Helvetica, Arial, sans-serif" font-size="12.5" font-weight="normal" fill="#1F1F1F" text-anchor="start" >3. In each block, attention lets every token gather information from</text>
+<text x="914" y="226" font-family="Helvetica, Arial, sans-serif" font-size="12.5" font-weight="normal" fill="#1F1F1F" text-anchor="start" >   earlier tokens (the only place tokens interact); the MLP then</text>
+<text x="914" y="243" font-family="Helvetica, Arial, sans-serif" font-size="12.5" font-weight="normal" fill="#1F1F1F" text-anchor="start" >   processes each token on its own.</text>
+<text x="914" y="260" font-family="Helvetica, Arial, sans-serif" font-size="12.5" font-weight="normal" fill="#1F1F1F" text-anchor="start" >4. The output layer turns each vector into scores for the next token.</text>
+<text x="914" y="277" font-family="Helvetica, Arial, sans-serif" font-size="12.5" font-weight="normal" fill="#1F1F1F" text-anchor="start" >5. Training nudges every weight so the true next token gets a higher</text>
+<text x="914" y="294" font-family="Helvetica, Arial, sans-serif" font-size="12.5" font-weight="normal" fill="#1F1F1F" text-anchor="start" >   score. Almost all the arithmetic is in the orange matrix multiplies,</text>
+<text x="914" y="311" font-family="Helvetica, Arial, sans-serif" font-size="12.5" font-weight="normal" fill="#1F1F1F" text-anchor="start" >   which is why they are the ones that run in FP8.</text>
+<rect x="900" y="352" width="590" height="340" rx="10" fill="#FFFFFF" stroke="#BBBBBB" stroke-width="1.5"/>
+<text x="914" y="376" font-family="Helvetica, Arial, sans-serif" font-size="15" font-weight="bold" fill="#1F1F1F" text-anchor="start" >Inside one FP8 linear layer (orange boxes; 6 per block)</text>
+<text x="914" y="396" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="bold" fill="#1F1F1F" text-anchor="start" >Forward:  Y = X W^T</text>
+<rect x="914" y="408" width="180" height="40" rx="8" fill="#F2F2F2" stroke="#8C8C8C" stroke-width="1.5"/>
+<text x="922" y="426" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >X activations [T x 512]</text>
+<text x="922" y="440" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="normal" fill="#555555" text-anchor="start" >-&gt; round to FP8 e4m3</text>
+<rect x="914" y="452" width="52" height="18" rx="9" fill="#0E7C72"/>
+<text x="920" y="465" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="start" >act_in</text>
+<rect x="1119" y="408" width="180" height="40" rx="8" fill="#F2F2F2" stroke="#8C8C8C" stroke-width="1.5"/>
+<text x="1127" y="426" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >W weight (fp32 master)</text>
+<text x="1127" y="440" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="normal" fill="#555555" text-anchor="start" >-&gt; round to FP8 e4m3</text>
+<rect x="1119" y="452" width="32" height="18" rx="9" fill="#0E7C72"/>
+<text x="1125" y="465" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="start" >w_q</text>
+<rect x="1324" y="408" width="148" height="40" rx="8" fill="#FDE8D4" stroke="#D9731F" stroke-width="1.5"/>
+<text x="1332" y="426" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="bold" fill="#1F1F1F" text-anchor="start" >matrix multiply</text>
+<text x="1332" y="440" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="normal" fill="#555555" text-anchor="start" >-&gt; Y, passed on</text>
+<line x1="1094" y1="428" x2="1117" y2="428" stroke="#1F1F1F" stroke-width="1.6" marker-end="url(#arrow)"/>
+<line x1="1299" y1="428" x2="1322" y2="428" stroke="#1F1F1F" stroke-width="1.6" marker-end="url(#arrow)"/>
+<text x="914" y="500" font-family="Helvetica, Arial, sans-serif" font-size="13" font-weight="bold" fill="#1F1F1F" text-anchor="start" >Backward:  G = dLoss/dY arrives from the layer above</text>
+<rect x="914" y="512" width="190" height="40" rx="8" fill="#F2F2F2" stroke="#8C8C8C" stroke-width="1.5"/>
+<text x="922" y="530" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >G gradient [T x 512]</text>
+<text x="922" y="544" font-family="Helvetica, Arial, sans-serif" font-size="11" font-weight="normal" fill="#555555" text-anchor="start" >-&gt; round to FP8 e5m2</text>
+<rect x="914" y="556" width="66" height="18" rx="9" fill="#0E7C72"/>
+<text x="920" y="569" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="start" >grad_out</text>
+<rect x="1144" y="512" width="328" height="40" rx="8" fill="#FDE8D4" stroke="#D9731F" stroke-width="1.5"/>
+<text x="1152" y="530" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >dX = G W  (passed down)</text>
+<text x="1152" y="544" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >dW = G^T X  (the weight's gradient)</text>
+<line x1="1104" y1="532" x2="1142" y2="532" stroke="#1F1F1F" stroke-width="1.6" marker-end="url(#arrow)"/>
+<text x="914" y="598" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >act_in, w_q and grad_out are measured on the exact values being rounded:</text>
+<text x="914" y="614" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >scale (the FP8 scale used), sat_frac (share clipped at the FP8 maximum),</text>
+<text x="914" y="630" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >underflow_frac (share rounded to zero), qerr (relative rounding error),</text>
+<text x="914" y="646" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >plus rms, absmax, kurt, chan_ratio and nonfinite.</text>
+<text x="914" y="662" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >These rows are named after the layer, without '.weight', e.g.</text>
+<text x="914" y="678" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >transformer.h.3.attn.c_q with kind act_in.</text>
+<rect x="900" y="708" width="590" height="206" rx="10" fill="#FFFFFF" stroke="#BBBBBB" stroke-width="1.5"/>
+<text x="914" y="732" font-family="Helvetica, Arial, sans-serif" font-size="15" font-weight="bold" fill="#1F1F1F" text-anchor="start" >Every parameter also gets five rows (names end in .weight)</text>
+<rect x="914" y="742" width="52" height="18" rx="9" fill="#0E7C72"/>
+<text x="920" y="755" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="start" >weight</text>
+<text x="984" y="755" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >its values after this step</text>
+<rect x="914" y="764" width="39" height="18" rx="9" fill="#0E7C72"/>
+<text x="920" y="777" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="start" >grad</text>
+<text x="984" y="777" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >its gradient this step</text>
+<rect x="914" y="786" width="52" height="18" rx="9" fill="#0E7C72"/>
+<text x="920" y="799" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="start" >update</text>
+<text x="984" y="799" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >the change the optimiser applied this step</text>
+<rect x="914" y="808" width="46" height="18" rx="9" fill="#0E7C72"/>
+<text x="920" y="821" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="start" >opt_m</text>
+<text x="984" y="821" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >optimiser momentum (AdamW exp_avg / Muon momentum)</text>
+<rect x="914" y="830" width="46" height="18" rx="9" fill="#0E7C72"/>
+<text x="920" y="843" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="start" >opt_v</text>
+<text x="984" y="843" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >optimiser 2nd moment (AdamW exp_avg_sq / Muon's small factored one)</text>
+<text x="914" y="866" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >Muon updates the orange matrices; AdamW updates everything else</text>
+<text x="914" y="882" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >(embeddings, lm_head, gates, lambdas). Parameters with no gradient</text>
+<text x="914" y="898" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#555555" text-anchor="start" >yet have no opt_m / opt_v rows.</text>
+<rect x="900" y="930" width="590" height="461" rx="10" fill="#FFFFFF" stroke="#BBBBBB" stroke-width="1.5"/>
+<text x="914" y="954" font-family="Helvetica, Arial, sans-serif" font-size="15" font-weight="bold" fill="#1F1F1F" text-anchor="start" >Where is a tensor? Look up its name</text>
+<text x="914" y="974" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="bold" fill="#1F1F1F" text-anchor="start" >name in tensors_*.parquet (i = the layer column)</text>
+<text x="1230" y="974" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="bold" fill="#1F1F1F" text-anchor="start" >where it is in the diagram</text>
+<rect x="908" y="981" width="574" height="21" rx="3" fill="#F4F7F7" stroke="#F4F7F7" stroke-width="0"/>
+<text x="914" y="996" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >transformer.h.i.attn.c_q / c_k / c_v</text>
+<text x="1230" y="996" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >block i, attention: query / key / value</text>
+<text x="914" y="1017" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >transformer.h.i.attn.c_proj</text>
+<text x="1230" y="1017" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >block i, attention output</text>
+<rect x="908" y="1023" width="574" height="21" rx="3" fill="#F4F7F7" stroke="#F4F7F7" stroke-width="0"/>
+<text x="914" y="1038" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >transformer.h.i.mlp.c_fc</text>
+<text x="1230" y="1038" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >block i, MLP up-projection</text>
+<text x="914" y="1059" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >transformer.h.i.mlp.c_proj</text>
+<text x="1230" y="1059" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >block i, MLP down-projection</text>
+<rect x="908" y="1065" width="574" height="21" rx="3" fill="#F4F7F7" stroke="#F4F7F7" stroke-width="0"/>
+<text x="914" y="1080" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >transformer.h.i.attn.ve_gate</text>
+<text x="1230" y="1080" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >block i (odd), value-embedding gate</text>
+<text x="914" y="1101" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >value_embeds.i</text>
+<text x="1230" y="1101" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >block i (odd), value-embedding table</text>
+<rect x="908" y="1107" width="574" height="21" rx="3" fill="#F4F7F7" stroke="#F4F7F7" stroke-width="0"/>
+<text x="914" y="1122" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >attn.i</text>
+<text x="1230" y="1122" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >block i, attention scores  (kind attn)</text>
+<text x="914" y="1143" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >resid.i</text>
+<text x="1230" y="1143" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >stream after block i  (kind resid)</text>
+<rect x="908" y="1149" width="574" height="21" rx="3" fill="#F4F7F7" stroke="#F4F7F7" stroke-width="0"/>
+<text x="914" y="1164" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >transformer.wte</text>
+<text x="1230" y="1164" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >token embedding table</text>
+<text x="914" y="1185" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >lm_head</text>
+<text x="1230" y="1185" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >output layer</text>
+<rect x="908" y="1191" width="574" height="21" rx="3" fill="#F4F7F7" stroke="#F4F7F7" stroke-width="0"/>
+<text x="914" y="1206" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >smear_gate, smear_lambda</text>
+<text x="1230" y="1206" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >smear (after the embedding)</text>
+<text x="914" y="1227" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >resid_lambdas, x0_lambdas</text>
+<text x="1230" y="1227" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >per-block mixing numbers (all blocks)</text>
+<rect x="908" y="1233" width="574" height="21" rx="3" fill="#F4F7F7" stroke="#F4F7F7" stroke-width="0"/>
+<text x="914" y="1248" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#1F1F1F" text-anchor="start" >backout_lambda</text>
+<text x="1230" y="1248" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >backout (before the output layer)</text>
+<text x="914" y="1277" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11.5" font-weight="normal" fill="#1F1F1F" text-anchor="start" >Kinds: act_in, w_q, grad_out  -&gt; the FP8 layer itself (name without .weight)</text>
+<text x="914" y="1293" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11.5" font-weight="normal" fill="#1F1F1F" text-anchor="start" >       weight, grad, update, opt_m, opt_v  -&gt; a parameter (name + .weight)</text>
+<text x="914" y="1309" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11.5" font-weight="normal" fill="#1F1F1F" text-anchor="start" >       attn, resid  -&gt; attention scores / residual stream of block i</text>
+<text x="914" y="1325" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="normal" fill="#555555" text-anchor="start" >Within one step, idx increases in execution order: forward (block 0 -&gt;</text>
+<text x="914" y="1341" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="normal" fill="#555555" text-anchor="start" >7), backward (block 7 -&gt; 0), then parameters. layer = -1 means 'not in a</text>
+<text x="914" y="1357" font-family="Helvetica, Arial, sans-serif" font-size="11.5" font-weight="normal" fill="#555555" text-anchor="start" >block'. Per-step scalars (dashed tags) are in scalars_*.parquet.</text>
+<rect x="900" y="1407" width="590" height="170" rx="10" fill="#FFFFFF" stroke="#BBBBBB" stroke-width="1.5"/>
+<text x="914" y="1431" font-family="Helvetica, Arial, sans-serif" font-size="15" font-weight="bold" fill="#1F1F1F" text-anchor="start" >Legend</text>
+<rect x="914" y="1441" width="34" height="18" rx="4" fill="#FDE8D4" stroke="#D9731F" stroke-width="1.5"/>
+<text x="958" y="1455" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >FP8 matrix multiply (6 per block: 48 at depth 8)</text>
+<rect x="914" y="1465" width="34" height="18" rx="4" fill="#DDEBFA" stroke="#2F6DB5" stroke-width="1.5"/>
+<text x="958" y="1479" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >bf16 matrix multiply or lookup table (not FP8)</text>
+<rect x="914" y="1489" width="34" height="18" rx="4" fill="#EEE5F8" stroke="#7A4BB0" stroke-width="1.5"/>
+<text x="958" y="1503" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >small learned numbers / gates (AdamW)</text>
+<rect x="914" y="1513" width="34" height="18" rx="4" fill="#F2F2F2" stroke="#8C8C8C" stroke-width="1.5"/>
+<text x="958" y="1527" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >operation without weights</text>
+<rect x="914" y="1543" width="52" height="18" rx="9" fill="#0E7C72"/>
+<text x="920" y="1556" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="start" >act_in</text>
+<text x="975.26" y="1556" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >row kind in tensors_*.parquet</text>
+<rect x="1180" y="1543" width="39" height="18" rx="9" fill="#FFFFFF" stroke="#0E7C72" stroke-width="1.4" stroke-dasharray="3 2"/>
+<text x="1186" y="1556" font-family="DejaVu Sans Mono, Menlo, Consolas, monospace" font-size="11" font-weight="normal" fill="#0E7C72" text-anchor="start" >loss</text>
+<text x="1227.84" y="1556" font-family="Helvetica, Arial, sans-serif" font-size="12" font-weight="normal" fill="#1F1F1F" text-anchor="start" >column in scalars_*.parquet</text>
+</svg>

@@ -1,0 +1,24 @@
+# Pilot, family A (learning rate). Find the band of lr_scale where FP8 runs fail after a healthy
+# stretch rather than at once or never. The bf16 group at the same severities shows how much of the
+# failure is FP8-specific.
+#   python scripts/sweep.py make configs/sweeps/pilot_lr.toml
+#   python scripts/sweep.py run runs/pilot_lr --gpus 0 --per-gpu 2
+name = "pilot_lr"
+base = "../base.toml"
+seeds = [0]
+
+[[group]]
+id = "A"
+family = ["A"]
+grid = { "optim.lr_scale" = [1, 2, 4, 8, 16, 32] }
+
+[[group]]
+id = "A-warm"            # short warmup makes high-LR failures earlier; long warmup later
+family = ["A"]
+grid = { "optim.lr_scale" = [8, 16], "schedule.warmup_steps" = [10, 400] }
+
+[[group]]
+id = "A-bf16"
+family = ["A"]
+overrides = { "fp8.enabled" = false }
+grid = { "optim.lr_scale" = [4, 8, 16, 32] }
