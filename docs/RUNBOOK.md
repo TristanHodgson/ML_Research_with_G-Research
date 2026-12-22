@@ -11,6 +11,8 @@ python -m pytest -q                   # ~1 min; -m "not slow" skips the sweep-qu
 
 ## 2. GPU machine setup
 
+First time on an AWS box? The step-by-step walkthrough (bash, tmux, S3 sync) is in the README: [First run on an AWS GPU box](../README.md#first-run-on-an-aws-gpu-box). The GPU needs compute capability ≥ 8.0 (bf16); a T4 or V100 will not run.
+
 Pick one GPU type and keep it for the whole project ([BUDGET.md](BUDGET.md)).
 
 ```bash

@@ -154,6 +154,99 @@ python scripts/label_runs.py runs/pilot_lr --out datasets/pilot_lr
 
 Before the first sweep on a new GPU, run `python scripts/check_determinism.py --price-per-hour 2.0`. It checks that replay is exact and measures the cost per run. See [docs/RUNBOOK.md](docs/RUNBOOK.md).
 
+### First run on an AWS GPU box
+
+Start from a new AWS instance with the NVIDIA driver installed (≥ 570) and a terminal that may be plain `sh`. The GPU must support bf16 (compute capability ≥ 8.0). A T4 or V100 stops at start-up with `bf16 needs an Ampere or newer GPU`. We use **g6.xlarge (NVIDIA L4, 24 GB)**, which also has FP8 hardware, so the `scaled_mm` cross-check runs. Create the instance with a **root volume of about 100 GB**. Training reads the data and writes checkpoints on local disk, so an S3 bucket is only for copying results off.
+
+**0. Switch to bash and check the machine**
+
+```bash
+bash                      # plain sh has no `source`
+nvidia-smi                # shows the GPU and a driver version >= 570
+python3 --version         # needs >= 3.11; otherwise install python3.12 and use PYTHON=python3.12 below
+df -h ~                   # at least 30 GB free for one run
+aws --version             # the AWS CLI is needed for step 7
+```
+
+**1. Work inside tmux**, so a dropped SSH connection doesn't kill the run. Detach with `Ctrl-b d`; reattach with `tmux attach -t instab`.
+
+```bash
+tmux new -s instab bash
+```
+
+**2. Get the code and install** (a few minutes; uses CUDA 12.8 PyTorch)
+
+```bash
+git clone https://github.com/TristanHodgson/ML_Research_with_G-Research.git instab && cd instab
+./setup.sh gpu            # or: PYTHON=python3.12 ./setup.sh gpu
+source .venv/bin/activate
+```
+
+Setup ends with `cuda available: True`. If it says `False`, stop and fix the driver. If the repo is private, `git clone` asks for a GitHub username and a personal access token as the password.
+
+**3. Test the setup** (about 2 minutes)
+
+```bash
+python -m pytest -q -m "not slow"
+python -m pytest -q -m gpu -rs      # on an L4: 2 passed. 2 skipped means the GPU has no FP8 hardware (fine for training)
+```
+
+**4. Prepare the data** (once; 15–30+ min, CPU-bound, so slower on 4 vCPUs)
+
+```bash
+BUCKET=<your-bucket-name>           # your S3 bucket, in the region below
+REGION=eu-west-2
+# If you already uploaded a prepared dataset, skip the preparation:
+#   aws s3 sync s3://$BUCKET/data/climbmix ~/.cache/instab/climbmix --region $REGION
+python scripts/prepare_data.py
+rm -rf ~/.cache/instab/raw          # the downloaded shards; training only needs climbmix/ (about 2 GB)
+aws s3 sync ~/.cache/instab/climbmix s3://$BUCKET/data/climbmix --region $REGION    # keep it for the next box
+```
+
+**5. Check the plan, then train one model**
+
+```bash
+python scripts/train.py --run-id first-base --dry-run     # prints the plan: CUDA, FP8 on, ~50M parameters, 3000 steps
+python scripts/train.py --run-id first-base
+```
+
+This uses [configs/base.toml](configs/base.toml) unchanged. Add `section.key=value` overrides to change settings; for a run likely to fail, try `optim.lr_scale=4`. Progress goes to the console and `runs/first-base/train.log`. In a second tmux pane (`Ctrl-b %`), `nvidia-smi` shows GPU use. If it is interrupted, `python scripts/train.py --resume runs/first-base` continues from the last checkpoint.
+
+| Problem | Fix |
+| --- | --- |
+| CUDA out of memory | add `data.device_batch_size=16` (same result, less memory) |
+| crash in `torch.compile` or attention | add `runtime.compile=false` and/or `runtime.attn_backend=sdpa_math` |
+| the disk fills up | add `checkpoint.every=500` (does not change the numerics; replay later has to start earlier) |
+
+**6. Label the run and look at it**
+
+```bash
+python scripts/label_runs.py runs/first-base --out datasets/first
+python -c "import pandas as pd; print(pd.read_parquet('datasets/first/runs.parquet').T)"
+```
+
+**7. Copy the results to S3.** The instance needs credentials for the bucket (usually an IAM role). Check with `aws s3 ls s3://$BUCKET --region $REGION`.
+
+```bash
+# Telemetry, config and labels: small, and this is the dataset
+aws s3 sync runs/first-base s3://$BUCKET/runs/first-base --exclude 'checkpoints/*' --exclude 'dense/*' --region $REGION
+aws s3 sync datasets/first s3://$BUCKET/datasets/first --region $REGION
+# Checkpoints: large, only needed for replay
+aws s3 sync runs/first-base/checkpoints s3://$BUCKET/runs/first-base/checkpoints --region $REGION
+```
+
+`sync` skips files that are already uploaded, so it is safe to re-run. To fetch results elsewhere, run the same command with source and destination swapped.
+
+**8. Stop the instance** once the uploads have finished, so it stops charging. Local disk is lost if you terminate it.
+
+**Optional: measure the cost.** Nothing has been verified on a GPU yet (determinism, step time, £ per run). This takes a few minutes and has to pass before any sweep:
+
+```bash
+python scripts/check_determinism.py --price-per-hour 0.79      # g6.xlarge; use your instance's £/h
+```
+
+Sweeps need more disk (about 11 GB per run in flight) and should upload to S3 as runs finish; see [docs/RUNBOOK.md](docs/RUNBOOK.md). Bitwise replay only holds on the same GPU type, so keep using L4s for the whole dataset.
+
 ### Try everything on a laptop first
 
 ```bash
