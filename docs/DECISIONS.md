@@ -14,7 +14,7 @@ Why:
 - **Coverage of family B.** Family B needs delayed scaling, per-row and MX-style block scales, per-role formats, margins (deliberate over-scaling) and FP8 `lm_head`. torchao's float8 training covers tensor/row-wise current scaling. TE covers more, but it is a large, opaque dependency and hard to make deterministic.
 - **Telemetry from inside the quantiser.** Saturation fraction, underflow fraction, quantisation error and the scale actually used are computed in the same pass as the cast. These are probably the most FP8-specific precursors, and a library would hide them.
 - **Determinism and testability.** The emulation runs on CPU, so every recipe is covered by bitwise replay tests in CI with no GPU.
-- **Hardware freedom.** Emulation does not need FP8 tensor cores, so A100s (cheaper) work too.
+- **Hardware freedom.** Emulation does not need FP8 tensor cores, so A100s and A10Gs (cheaper) work too (see D13).
 
 **What we give up.** Speed, which the project does not need. Also *exact* summation order inside a hardware FP8 GEMM. The `scaled_mm` backend runs the hardware path for tensor/row scaling, and `tests/test_fp8.py::test_scaled_mm_matches_emulated` checks the two agree on an FP8 GPU. **If we want to claim transfer to real FP8 training, re-run a sample of failing configs with `fp8.backend = "scaled_mm"`** and check that they fail the same way.
 
@@ -78,3 +78,11 @@ Usability requirement from the user: changing training data, dataset, learning r
 - **Allowed values.** Every setting's allowed values live in `config.ALLOWED`, used by `validate()` (which reports every bad value at once, by name) and printed by `--show-config`; the README table quotes them.
 - **Path vs. identity.** `data.dataset` is a name or path, so it stays out of the trajectory hash and a dataset can live anywhere on a machine. Its identity (vocab, token count, tokenizer digest, source) is instead stored in every checkpoint and checked on resume and replay.
 
+
+## D13. FP8 rounding is done with fp32 arithmetic, so compiled emulation runs on Ampere
+
+The first GPU run (A10G, sm_86) failed while compiling the quantiser: Triton only emits E4M3 casts on sm_89+ (Ada/Hopper), so D1's "hardware freedom" did not hold with `runtime.compile = true`. That also ruled out the A100.
+
+The quantiser now rounds to the FP8 grid with `round_to_fp8_grid` (exponent bits give a power-of-two ulp, then `round` half to even, with saturation and subnormals as before). These are fp32/int32 ops only, and every step is exact. `deq` and the stats come from these grid values. The FP8 storage tensor `q` is cast inside the graph where the device supports it (CPU, sm_89+). On older GPUs it leaves the graph as bf16, which holds every FP8 value exactly, and is cast eagerly. That costs one small extra kernel per quantisation.
+
+**Numerics unchanged.** `tests/test_fp8.py::test_round_to_fp8_grid_matches_torch_cast` checks the rounding against torch's cast, bitwise: every FP8 value, every tie, their fp32 neighbours and 200k random values. Runs from before and after this change are bitwise identical on the same hardware, so the trajectory hash did not change.

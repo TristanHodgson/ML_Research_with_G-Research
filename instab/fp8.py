@@ -12,8 +12,8 @@ the recipes needed for failure family B:
 
 Backends
 --------
-emulated (default): values are really rounded to FP8 (torch.float8_* casts, with saturation),
-then dequantised and multiplied with a bf16 GEMM (pow2 scales) or fp32/TF32 GEMM (other
+emulated (default): values are really rounded to FP8 (round-to-nearest-even onto the FP8 grid,
+with saturation and subnormals, bitwise equal to a torch.float8_* cast), then dequantised and multiplied with a bf16 GEMM (pow2 scales) or fp32/TF32 GEMM (other
 scales), both accumulating in fp32. Dequantised FP8 values are exactly representable in
 bf16/TF32, so this matches a hardware FP8 GEMM with fp32 accumulation up to summation
 order. It supports every recipe and runs on any device, including CPU for tests.
@@ -70,10 +70,35 @@ def set_compile(enabled: bool) -> None:
     _COMPILE = enabled
 
 
+def round_to_fp8_grid(x: torch.Tensor, fp8_dtype: torch.dtype) -> torch.Tensor:
+    """Round fp32 values in [-fp8_max, fp8_max] to the nearest FP8 value (ties to even, with subnormals), in fp32.
+
+    Bitwise equal to x.to(fp8_dtype).float() (tests/test_fp8.py checks this), but uses only fp32/int32 ops.
+    Triton can only emit FP8 casts on sm_89+, so this keeps the compiled quantiser working on Ampere
+    (A100, A10G). Every step is exact: the ulp is a power of two read from the exponent bits, and
+    x * (1/ulp) and round(.) * ulp are exact in fp32.
+    """
+    m = _MANTISSA_BITS[fp8_dtype]
+    emin = math.frexp(torch.finfo(fp8_dtype).smallest_normal)[1] - 1  # -6 for E4M3, -14 for E5M2
+    e = ((x.view(torch.int32) >> 23) & 0xFF) - 127                     # unbiased exponent of x
+    e = e.clamp_min(emin)                                              # subnormals share the lowest binade's ulp
+    ulp = ((e - m + 127) << 23).view(torch.float32)
+    inv_ulp = ((127 - (e - m)) << 23).view(torch.float32)
+    return torch.round(x * inv_ulp) * ulp                              # torch.round rounds half to even
+
+
+def fp8_cast_in_graph(device: torch.device) -> bool:
+    """Whether compiled code may cast to FP8 dtypes on this device (Triton needs sm_89+ for E4M3)."""
+    return device.type != "cuda" or torch.cuda.get_device_capability(device) >= (8, 9)
+
+
 def _quantize_impl(x: torch.Tensor, fp8_dtype: torch.dtype, granularity: str, block: int, pow2: bool, margin: int,
                    hist: torch.Tensor | None, seen: torch.Tensor | None, amax_mode: str, mm_dtype: torch.dtype,
-                   want_stats: bool):
+                   want_stats: bool, cast_q: bool = True):
     """Quantise a 2D tensor along its last dim. Returns (q_fp8, inv_scale, deq, stats_vec | None).
+
+    With cast_q=False, q is returned as bf16 values on the FP8 grid (exact) and the caller casts it to
+    fp8_dtype outside the compiled graph.
 
     inv_scale has shape [] (tensor), [R, 1] (row) or [R, C//block, 1] (block); deq has x's shape in mm_dtype.
     If `hist` is given (delayed scaling, tensor granularity), the scale comes from the amax history,
@@ -108,8 +133,9 @@ def _quantize_impl(x: torch.Tensor, fp8_dtype: torch.dtype, granularity: str, bl
         scale = torch.where(torch.isnan(scale), scale, p2)
     inv_scale = scale.reciprocal()
     xs = xb * scale
-    q = xs.clamp(-fp8_max, fp8_max).to(fp8_dtype)
-    deq = (q.to(torch.float32) * inv_scale).reshape(R, C)
+    qf = round_to_fp8_grid(xs.clamp(-fp8_max, fp8_max), fp8_dtype)
+    q = qf.to(fp8_dtype) if cast_q else qf.to(torch.bfloat16)  # bf16 holds every FP8 value exactly
+    deq = (qf * inv_scale).reshape(R, C)
 
     stats = None
     if want_stats:
@@ -140,11 +166,17 @@ def _quantize_impl(x: torch.Tensor, fp8_dtype: torch.dtype, granularity: str, bl
 def quantize(x, fp8_dtype, granularity="tensor", block=32, pow2=True, margin=0, hist=None, seen=None,
              amax_mode="max", mm_dtype=torch.bfloat16, want_stats=False):
     fn = _quantize_impl
+    cast_q = True
     if _COMPILE and x.is_cuda:
         fn = _compiled_cache.get("q")
         if fn is None:
             fn = _compiled_cache["q"] = torch.compile(_quantize_impl, dynamic=False, fullgraph=True)
-    return fn(x.contiguous(), fp8_dtype, granularity, block, pow2, margin, hist, seen, amax_mode, mm_dtype, want_stats)
+        cast_q = fp8_cast_in_graph(x.device)
+    q, inv, deq, stats = fn(x.contiguous(), fp8_dtype, granularity, block, pow2, margin, hist, seen, amax_mode,
+                            mm_dtype, want_stats, cast_q)
+    if not cast_q:
+        q = q.to(fp8_dtype)  # eager cast: exact, and works on any GPU
+    return q, inv, deq, stats
 
 
 @dataclass

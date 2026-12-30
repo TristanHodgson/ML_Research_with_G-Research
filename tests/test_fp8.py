@@ -2,7 +2,7 @@ import pytest
 import torch
 
 from instab.config import FP8Config
-from instab.fp8 import FP8_DTYPES, FP8Linear, quantize
+from instab.fp8 import FP8_DTYPES, FP8Linear, _quantize_impl, quantize, round_to_fp8_grid
 from instab.telemetry import COL
 
 E4M3 = FP8_DTYPES["e4m3"]
@@ -12,6 +12,36 @@ E5M2 = FP8_DTYPES["e5m2"]
 def _x(shape=(64, 128), seed=0, scale=1.0):
     g = torch.Generator().manual_seed(seed)
     return torch.randn(shape, generator=g) * scale
+
+
+@pytest.mark.parametrize("fmt", ["e4m3", "e5m2"])
+def test_round_to_fp8_grid_matches_torch_cast(fmt):
+    """The arithmetic rounding used inside the compiled quantiser (Ampere has no FP8 casts in Triton)
+    must be bitwise equal to torch's cast: every FP8 value, every midpoint (ties), their fp32 neighbours,
+    and random values across all binades, including subnormals, zeros and fp32 denormals."""
+    dt = FP8_DTYPES[fmt]
+    fmax = torch.finfo(dt).max
+    grid = torch.arange(256, dtype=torch.uint8).view(dt).float()
+    grid = grid[torch.isfinite(grid)].unique()                     # includes -0 and 0
+    mids = (grid[1:] + grid[:-1]) / 2
+    near = torch.cat([mids.nextafter(torch.tensor(float("inf"))), mids.nextafter(torch.tensor(float("-inf")))])
+    g = torch.Generator().manual_seed(0)
+    rand = torch.randn(200_000, generator=g) * torch.exp2(torch.randint(-30, 12, (200_000,), generator=g).float())
+    x = torch.cat([grid, mids, near, rand, torch.tensor([0.0, -0.0, 1e-40, -1e-40, fmax, -fmax])]).clamp(-fmax, fmax)
+    got = round_to_fp8_grid(x, dt)
+    ref = x.to(dt).float()
+    assert torch.equal(got.view(torch.int32), ref.view(torch.int32))  # bitwise, so -0 keeps its sign
+
+
+@pytest.mark.parametrize("gran", ["tensor", "block"])
+def test_quantize_without_in_graph_cast_is_identical(gran):
+    """The Ampere path (q returned on the FP8 grid in bf16, cast outside the graph) gives the same result."""
+    x = _x(scale=3.0)
+    a = _quantize_impl(x, E4M3, gran, 32, True, 0, None, None, "max", torch.bfloat16, True, True)
+    b = _quantize_impl(x, E4M3, gran, 32, True, 0, None, None, "max", torch.bfloat16, True, False)
+    assert torch.equal(a[0].view(torch.uint8), b[0].to(E4M3).view(torch.uint8))
+    for u, v in zip(a[1:], b[1:]):
+        assert torch.equal(u, v) or torch.allclose(u, v, rtol=0, atol=0, equal_nan=True)
 
 
 @pytest.mark.parametrize("gran", ["tensor", "row", "block"])
