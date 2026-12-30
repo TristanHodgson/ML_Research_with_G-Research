@@ -62,7 +62,7 @@ pow2_scales = true          # round scales down to powers of two
 margin = 0                  # scale = fp8_max / (amax * 2**margin); negative = deliberate saturation
 include = ["transformer.h.*.attn.c_[qkv]", "transformer.h.*.attn.c_proj", "transformer.h.*.mlp.c_*"]  # add "lm_head" for an FP8 head
 exclude = []
-fast_accum = false          # scaled_mm backend only
+fast_accum = false          # scaled_mm backend only: faster, lower-precision accumulation
 
 # --------------------------------------------------------------------------------------------
 [optim]
@@ -129,9 +129,9 @@ retention = "failure_window"   # failure_window | all  (applied when the run end
 keep_every = 1000           # failure_window: keep step 0, the last step, multiples of this ...
 pre_failure_window = 500    # ... and every checkpoint in this many steps before a failure
 ring_size = 4               # keep the last N full states in memory; written to dense/ if the run hits NaN
-ring_every = 1
-ring_grads = true
-ring_optimizer = true
+ring_every = 1              # snapshot every N steps
+ring_grads = true           # include gradients in the snapshots
+ring_optimizer = true       # include optimiser state in the snapshots
 
 # --------------------------------------------------------------------------------------------
 [failure]
@@ -149,7 +149,7 @@ deterministic = true        # bitwise-reproducible kernels (needed for replay)
 compile = true              # torch.compile the fused kernels (CUDA only)
 attn_backend = "auto"       # auto | fa3 | sdpa_flash | sdpa_math | sdpa
 eval_every = 250            # validation loss every N steps (-1 = off)
-eval_tokens = 1048576
+eval_tokens = 1048576       # tokens per validation (2**20; always bf16)
 log_every = 10              # console log interval
 max_steps = 0               # stop (pause) after this many steps without changing the schedule; 0 = off
 

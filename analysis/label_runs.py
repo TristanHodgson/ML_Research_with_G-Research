@@ -1,11 +1,11 @@
 """
 Label runs and build the dataset tables.
 
-    python scripts/label_runs.py runs/pilot_lr runs/main --out dataset/
-    python scripts/label_runs.py runs/main --out dataset/ --reference      # also flag runs above the healthy median
+    python analysis/label_runs.py runs/pilot_lr runs/main --out datasets/main
+    python analysis/label_runs.py runs/main --out datasets/main --reference   # also flag runs above the healthy median
 
 Writes labels.json into every run directory and runs/events/mechanisms.parquet into --out.
-Labelling is offline and cheap: rerun it whenever the label definitions (instab/labels.py) change.
+Labelling is offline and cheap: rerun it whenever the label definitions (analysis/labels.py) change.
 """
 
 import argparse
@@ -13,9 +13,9 @@ import json
 import sys
 from dataclasses import fields
 
-from instab.config import _parse_value
-from instab.dataset import build_dataset
-from instab.labels import LabelConfig
+from analysis.dataset import build_dataset
+from analysis.labels import LabelConfig
+from instab.config import parse_value
 
 
 def main():
@@ -31,7 +31,7 @@ def main():
         k, v = s.split("=", 1)
         if k not in names:
             raise SystemExit(f"unknown label setting {k}; options: {sorted(names)}")
-        kw[k] = _parse_value(v)
+        kw[k] = parse_value(v)
     runs = build_dataset(args.roots, args.out, LabelConfig(**kw), use_reference=args.reference)
     if len(runs):
         print(runs.groupby(["family", "outcome"]).size().to_string())

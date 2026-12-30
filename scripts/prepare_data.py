@@ -184,10 +184,11 @@ def show_list():
     for k, (_, _, about) in DATASETS.items():
         print(f"  {k:12s} {about}")
     print(f"\nPrepared datasets in {data_root()} (use with data.dataset=NAME):")
-    for name in list_datasets():
+    names = list_datasets()
+    for name in names:
         m = json.loads((data_root() / name / "meta.json").read_text())
         print(f"  {name:20s} {m['train_tokens'] / 1e6:9.2f}M train tokens, vocab {m['vocab_size']}, from {m.get('dataset')}")
-    if not list_datasets():
+    if not names:
         print("  (none yet)")
 
 

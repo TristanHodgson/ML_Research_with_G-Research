@@ -74,13 +74,12 @@ def model_dims(cfg: ModelConfig, vocab_size: int) -> Dims:
     return Dims(cfg.depth, n_embd, n_head, n_kv, cfg.head_dim, hidden, vocab_size, padded, cfg.seq_len)
 
 
+@dataclass(eq=False)  # compared and hashed by identity, like the modules that share it
 class RuntimeCtx:
     """Mutable per-model runtime settings that are not part of the architecture."""
-
-    def __init__(self):
-        self.telemetry = None
-        self.attn_backend = "sdpa"
-        self.deterministic = True
+    telemetry: object = None
+    attn_backend: str = "sdpa"
+    deterministic: bool = True
 
 
 class CausalSelfAttention(nn.Module):
@@ -231,17 +230,15 @@ class GPT(nn.Module):
             nn.init.constant_(self.backout_lambda, 0.2)
         for ve in self.value_embeds.values():
             nn.init.uniform_(ve.weight, -s, s, generator=g)
-        cos, sin = self._rotary(self.dims.seq_len, self.dims.head_dim, device=self.cos.device)
-        self.cos, self.sin = cos, sin
+        self.restore_buffers()
         # Embedding tables in the compute dtype (as nanoChat): the optimizer tolerates it and it saves memory.
         self.transformer.wte.to(dtype=self.compute_dtype)
         for ve in self.value_embeds.values():
             ve.to(dtype=self.compute_dtype)
 
     def restore_buffers(self) -> None:
-        """Recompute non-persistent buffers (rotary tables) after load_state_dict on a fresh model."""
-        cos, sin = self._rotary(self.dims.seq_len, self.dims.head_dim, device=self.lm_head.weight.device)
-        self.cos, self.sin = cos, sin
+        """(Re)compute the non-persistent buffers (rotary tables): at init, and after load_state_dict."""
+        self.cos, self.sin = self._rotary(self.dims.seq_len, self.dims.head_dim, device=self.lm_head.weight.device)
 
     # --------------------------------------------------------------- forward
     def forward(self, idx: torch.Tensor, targets: torch.Tensor, z_loss: float = 0.0,

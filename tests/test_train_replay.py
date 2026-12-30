@@ -7,8 +7,8 @@ import pytest
 import torch
 
 from instab.checkpoint import list_checkpoints, load_checkpoint
-from instab.labels import LabelConfig, label_run
-from instab.replay import compare_state, replay
+from analysis.labels import LabelConfig, label_run
+from instab.replay import compare_state, dense_dump_hook, replay
 from instab.telemetry import load_scalars, load_tensor_stats
 from instab.trainer import Trainer, new_run_dir
 
@@ -49,6 +49,14 @@ def test_replay_is_bitwise_identical(tiny, extra):
     assert res.ok, res.summary()
     assert res.checkpoints_compared == [20, 30]
     assert res.tensor_stat_compared > 0
+
+
+def test_dense_dump_covers_only_the_requested_window(tiny, tmp_path):
+    rd, _ = _train(tiny(steps=20))
+    out = tmp_path / "dense"
+    res = replay(rd, 13, 16, hooks=[dense_dump_hook(out, start=13)], keep_outputs=False)
+    assert res.ok and res.start_checkpoint == 10                   # replays 10..15, dumps only 13..15
+    assert sorted(p.name for p in out.iterdir()) == ["dense_000013.pt", "dense_000014.pt", "dense_000015.pt"]
 
 
 def test_resume_equals_uninterrupted(tiny):

@@ -4,7 +4,7 @@ import textwrap
 import pandas as pd
 import pytest
 
-from instab.dataset import build_dataset
+from analysis.dataset import build_dataset
 from instab.sweep import expand, read_manifest, run_queue, status_table, write_sweep
 
 

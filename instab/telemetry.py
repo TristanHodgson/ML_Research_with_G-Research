@@ -28,6 +28,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
+from instab.common import atomic_path
+from instab.config import TelemetryConfig
+
 STAT_COLS = (
     "rms",            # sqrt(mean(x^2))
     "absmax",         # max |x|   (kind=attn: max attention logit)
@@ -92,6 +95,12 @@ def act_stats(x: torch.Tensor) -> dict[str, torch.Tensor]:
     }
 
 
+def stat_vector(stats: dict[str, torch.Tensor]) -> torch.Tensor:
+    """A dict of 0-d stats as an [S] fp32 vector in STAT_COLS order, NaN where a stat is missing."""
+    nan = next(iter(stats.values())).new_full((), float("nan"), dtype=torch.float32)
+    return torch.stack([stats[c].float() if c in stats else nan for c in STAT_COLS])
+
+
 @torch.no_grad()
 def foreach_stats(tensors: list[torch.Tensor]) -> torch.Tensor:
     """Stats for a list of parameter-like tensors in a handful of multi-tensor kernels. Returns [n, S]."""
@@ -120,27 +129,23 @@ class RowInfo:
 class Telemetry:
     """Collects stat vectors during a step and reduces them across micro-steps on device."""
 
-    def __init__(self, device: torch.device | str, enabled: bool = True, every: int = 1):
-        self.device = torch.device(device)
-        self.enabled = enabled
-        self.every = every
+    def __init__(self, device: torch.device | str, cfg: TelemetryConfig | None = None):
+        cfg = cfg or TelemetryConfig()
+        self.enabled, self.every, self.attention_rows = cfg.enabled, cfg.every, cfg.attention_rows
+        self.want = {"activations": cfg.activations, "params": cfg.params, "residual": cfg.residual,
+                     "attention": cfg.attention}
         self.rows: list[RowInfo] = []
         self._index: dict[tuple[str, str], int] = {}
-        self._nan = torch.tensor(float("nan"), device=self.device)
-        self._max_mask = torch.tensor([c in _MAX_COLS for c in STAT_COLS], device=self.device)
-        self._sum_mask = torch.tensor([c in _SUM_COLS for c in STAT_COLS], device=self.device)
+        device = torch.device(device)
+        self._max_mask = torch.tensor([c in _MAX_COLS for c in STAT_COLS], device=device)
+        self._sum_mask = torch.tensor([c in _SUM_COLS for c in STAT_COLS], device=device)
         self.active = False
         self._micro_blocks: list[tuple[tuple[int, ...], torch.Tensor]] = []
         self._cur: list[tuple[int, torch.Tensor]] | None = None
         self._step_recs: list[tuple[int, torch.Tensor]] = []
-        self.step = -1
-        # Per-kind switches, set by the trainer from TelemetryConfig
-        self.want = {"activations": True, "params": True, "residual": True, "attention": True}
-        self.attention_rows = 1
 
     # --- step structure -----------------------------------------------------
     def begin_step(self, step: int) -> None:
-        self.step = step
         self.active = self.enabled and (step % self.every == 0)
         self._micro_blocks = []
         self._step_recs = []
@@ -168,13 +173,10 @@ class Telemetry:
             self.rows.append(RowInfo(idx, name, kind, parse_layer(name), module_of(name)))
         return idx
 
-    def vec(self, stats: dict[str, torch.Tensor]) -> torch.Tensor:
-        return torch.stack([stats[c].float() if c in stats else self._nan for c in STAT_COLS])
-
     def record(self, name: str, kind: str, stats: dict[str, torch.Tensor] | torch.Tensor) -> None:
         if not self.active:
             return
-        v = stats if isinstance(stats, torch.Tensor) else self.vec(stats)
+        v = stats if isinstance(stats, torch.Tensor) else stat_vector(stats)
         rec = (self._row(name, kind), v.detach())
         (self._cur if self._cur is not None else self._step_recs).append(rec)
 
@@ -185,28 +187,26 @@ class Telemetry:
             self._step_recs.append((self._row(n, kind), mat[i]))
 
     # --- reduction ------------------------------------------------------------
+    def _reduce(self, m: torch.Tensor) -> torch.Tensor:
+        """[micro-steps, ..., S] -> [..., S]: max, sum or mean per stat column."""
+        return torch.where(self._max_mask, m.amax(0), torch.where(self._sum_mask, m.sum(0), m.mean(0)))
+
     def _reduce_micro(self) -> tuple[list[int], torch.Tensor | None]:
         if not self._micro_blocks:
             return [], None
-        keys = {k for k, _ in self._micro_blocks}
-        if len(keys) == 1:
-            m = torch.stack([b for _, b in self._micro_blocks])  # [m, n, S]
-            red = torch.where(self._max_mask, m.amax(0), torch.where(self._sum_mask, m.sum(0), m.mean(0)))
-            return list(self._micro_blocks[0][0]), red
+        if len({k for k, _ in self._micro_blocks}) == 1:
+            return list(self._micro_blocks[0][0]), self._reduce(torch.stack([b for _, b in self._micro_blocks]))
         # Rows differ between micro-steps (should not happen in normal training): group in Python.
         groups: dict[int, list[torch.Tensor]] = {}
         for idxs, block in self._micro_blocks:
             for j, i in enumerate(idxs):
                 groups.setdefault(i, []).append(block[j])
         order = sorted(groups)
-        red = []
-        for i in order:
-            m = torch.stack(groups[i])
-            red.append(torch.where(self._max_mask, m.amax(0), torch.where(self._sum_mask, m.sum(0), m.mean(0))))
-        return order, torch.stack(red)
+        return order, torch.stack([self._reduce(torch.stack(groups[i])) for i in order])
 
-    def end_step(self) -> tuple[np.ndarray, np.ndarray] | None:
-        """Returns (row indices, values [n, S]) on the host, or None if nothing was recorded."""
+    def end_step(self) -> tuple[np.ndarray, torch.Tensor] | None:
+        """(row indices, values [n, S] still on the device), or None if nothing was recorded.
+        The trainer copies the values to the host together with the step's scalars (one sync per step)."""
         if not self.active:
             return None
         idxs, red = self._reduce_micro()
@@ -217,8 +217,7 @@ class Telemetry:
         self._micro_blocks, self._step_recs = [], []
         if not parts:
             return None
-        vals = torch.cat(parts).cpu().numpy()
-        return np.asarray(idxs, dtype=np.int32), vals
+        return np.asarray(idxs, dtype=np.int32), torch.cat(parts)
 
 
 # ----------------------------------------------------------------------------
@@ -279,9 +278,8 @@ class StatsWriter:
 
 
 def _write_parquet(table: pa.Table, path: Path) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    pq.write_table(table, tmp, compression="zstd")
-    tmp.replace(path)
+    with atomic_path(path) as tmp:
+        pq.write_table(table, tmp, compression="zstd")
 
 
 def _part_range(p: Path) -> tuple[int, int]:

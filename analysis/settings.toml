@@ -1,0 +1,34 @@
+# Settings shared by the analysis scripts (analysis/plot_run.py, analysis/plot_updates.py).
+# This is NOT a training config: don't pass it to train.py.
+#
+#   python analysis/plot_run.py                 # plots the run named below
+#   python analysis/plot_run.py pilot_lr/r007   # any setting can be overridden on the command line
+#   python analysis/plot_run.py --list          # lists the runs in the bucket
+
+# Which run to plot. One of:
+#   "first-base"                  a run under s3://<bucket>/<prefix>/ (sweeps: "pilot_lr/r007")
+#   "s3://some-bucket/runs/x"     a full S3 path
+#   "runs/first-base"             a local run directory (no download)
+run = "first-base"
+
+# Our team's (t05) bucket. Left empty, it is read from the RESEARCH_EDGE_BUCKET environment variable.
+bucket = "research-edge-t05-data-157970769766"
+prefix = "runs"
+profile = "research-edge"   # AWS CLI profile; "" = default credentials (e.g. on an EC2 box with a role)
+region = "eu-west-2"
+
+# Downloads are cached here: plot_run.py fetches the telemetry only (small); plot_updates.py also fetches
+# the snapshots in checkpoints/ and dense/ (~0.36 GB each). Delete anything here to free space.
+# Each plot run re-syncs, which fetches only new files, so a running job's plots keep up.
+cache_dir = "runs/from_s3"
+
+# Output: <out_dir>/<run>/*.png and signals.csv (per-step candidate signals, one column each).
+out_dir = "plots"
+format = "png"              # png | pdf | svg (pdf and svg are vector: sharp at any zoom)
+dpi = 200                   # png resolution; 300 for print, 120 for quick looks
+
+# Zoom to a step range, e.g. [1500, 2200]. Empty = the whole run.
+steps = []
+
+# Mark loss spikes, divergence and the first NaN found by analysis/labels.py.
+mark_events = true

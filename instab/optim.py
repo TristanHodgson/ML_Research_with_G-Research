@@ -209,9 +209,8 @@ def setup_optimizer(model, ocfg: OptimConfig) -> MuonAdamW:
     ve = list(model.value_embeds.parameters())
     if ve:
         groups.append(adam(ve, ocfg.embedding_lr * dmodel_lr_scale * 0.5, (0.8, 0.995), 0.01))
-    misc = [p for n in ("smear_lambda", "backout_lambda") if (p := getattr(model, n, None)) is not None]
-    if getattr(model, "smear_gate", None) is not None:
-        misc.insert(0, model.smear_gate.weight)
+    named = dict(model.named_parameters())
+    misc = [named[n] for n in ("smear_gate.weight", "smear_lambda", "backout_lambda") if n in named]
     if misc:
         groups.append(adam(misc, 0.2, (0.8, 0.95), 0.0))
     if ocfg.matrix_optimizer == "muon":
@@ -222,7 +221,7 @@ def setup_optimizer(model, ocfg: OptimConfig) -> MuonAdamW:
     else:
         groups.append(adam(matrix_params, ocfg.adamw_matrix_lr, (0.9, 0.95), ocfg.adamw_matrix_wd))
     n_grouped = sum(len(g["params"]) for g in groups)
-    assert n_grouped == len(list(model.parameters())), "every parameter must be in exactly one optimizer group"
+    assert n_grouped == len(named), "every parameter must be in exactly one optimizer group"
     opt = MuonAdamW(groups)
     for g in opt.param_groups:
         g["initial_lr"] = g["lr"]

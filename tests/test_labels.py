@@ -1,6 +1,6 @@
 import numpy as np
 
-from instab.labels import LabelConfig, detect_divergence, detect_spikes
+from analysis.labels import LabelConfig, detect_divergence, detect_spikes
 
 
 def _curve(n=1000, seed=0):

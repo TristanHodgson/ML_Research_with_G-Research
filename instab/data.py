@@ -25,6 +25,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from instab.common import list_datasets
 from instab.config import ShockConfig
 
 META = "meta.json"
@@ -35,7 +36,6 @@ class TokenFile:
         self.dir = Path(data_dir)
         meta_path = self.dir / META
         if not meta_path.exists():
-            from instab.common import list_datasets
             have = list_datasets()
             raise FileNotFoundError(
                 f"no prepared dataset at {self.dir}. Make one with `python scripts/prepare_data.py "

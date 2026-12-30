@@ -163,7 +163,7 @@ class CheckpointConfig:
 
 @dataclass
 class FailureConfig:
-    """Online failure detection. Only decides when to stop a run; labels are computed offline (instab/labels.py)."""
+    """Online failure detection. Only decides when to stop a run; labels are computed offline (analysis/labels.py)."""
     divergence_delta: float = 1.5     # stop if EMA loss exceeds its running minimum by this many nats ...
     divergence_patience: int = 200    # ... for this many consecutive steps
     loss_ceiling: float = 0.0         # stop at once if EMA loss exceeds this (0 = ln(vocab_size) + 2)
@@ -246,7 +246,7 @@ def _coerce(value: Any, tp: Any, key: str) -> Any:
             value = [value]
         return [_coerce(v, inner, key) for v in value]
     if origin is dict:
-        kt, vt = typing.get_args(tp)
+        _, vt = typing.get_args(tp)
         return {str(k): _coerce(v, vt, key) for k, v in dict(value).items()}
     if origin in (typing.Union, types.UnionType):
         return value
@@ -309,7 +309,7 @@ def parse_count(text: str, key: str = "") -> float:
         raise ValueError(f"{key}: cannot parse {text!r} as a number (examples: 3000, 1e8, 100M, 1.5B)") from None
 
 
-def _parse_value(text: str) -> Any:
+def parse_value(text: str) -> Any:
     """Parse a CLI override value: Python/TOML-ish literals, falling back to a bare string."""
     lowered = text.strip().lower()
     if lowered in ("true", "false"):
@@ -332,7 +332,7 @@ def apply_overrides(d: dict, overrides: list[str]) -> dict:
             node = node.setdefault(p, {})
             if not isinstance(node, dict):
                 raise KeyError(f"override {key}: {p} is not a table")
-        node[parts[-1]] = _parse_value(text)
+        node[parts[-1]] = parse_value(text)
     return d
 
 
@@ -389,8 +389,6 @@ def trajectory_hash(cfg: RunConfig) -> str:
     d = _strip(to_dict(cfg), NON_TRAJECTORY_KEYS)
     return hashlib.sha256(json.dumps(d, sort_keys=True).encode()).hexdigest()[:16]
 
-
-# ----------------------------------------------------------------------------
 
 # ----------------------------------------------------------------------------
 # Allowed values of every setting. Used by validate(), printed by `train.py --show-config`,

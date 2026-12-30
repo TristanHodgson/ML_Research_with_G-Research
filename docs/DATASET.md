@@ -1,6 +1,6 @@
 # The dataset
 
-Every training run writes one self-contained **run directory**. `scripts/label_runs.py` labels a set of run directories and builds the **run-level tables** from them. Classifier features come from each run's Parquet telemetry; labels and targets come from the labels.
+Every training run writes one self-contained **run directory**. `analysis/label_runs.py` labels a set of run directories and builds the **run-level tables** from them. Classifier features come from each run's Parquet telemetry; labels and targets come from the labels.
 
 ## Run directory
 
@@ -12,15 +12,20 @@ runs/<sweep>/<run_id>/
   status.json        state: running | paused | completed | stopped | crashed; stop_reason, stop_step, step, tokens, total_time_s
   events.jsonl       start / resume / stop_condition / dense_dump / completed / paused / stopped / crash (with traceback) / retention
   train.log
+  stdout.log         console output, when the run was launched by the sweep runner
+  env_resume_SSSSSS.json, git_resume_SSSSSS.diff   the same as env.json / git.diff, for each resume
   stats/
     scalars_SSSSSS_EEEEEE.parquet   one row per step
     tensors_SSSSSS_EEEEEE.parquet   one row per (step, tensor, kind)
   checkpoints/ckpt_SSSSSS.pt        full state (after retention, see BUDGET.md)
   dense/dense_SSSSSS.pt             ring buffer: full weights/grads/opt state for the last steps before a NaN
-  labels.json                       written by scripts/label_runs.py (offline; safe to delete and rebuild)
+  dense/replay/dense_SSSSSS.pt      the same for any window, written by scripts/replay.py --dump-dense
+  labels.json                       written by analysis/label_runs.py (offline; safe to delete and rebuild)
 ```
 
-Each stats part covers the steps between two checkpoints and is written atomically (`.tmp` + rename). Read them with `instab.telemetry.load_scalars(run_dir)` / `load_tensor_stats(run_dir)`, or `instab.dataset.load_stats(run_dir)`, which concatenate the parts and handle resumed runs.
+Each stats part covers the steps between two checkpoints and is written atomically (`.tmp` + rename). Read them with `instab.telemetry.load_scalars(run_dir)` / `load_tensor_stats(run_dir)`, or `analysis.dataset.load_stats(run_dir)`, which concatenate the parts and handle resumed runs.
+
+Full snapshots (checkpoints and both kinds of dense file) are read with `analysis.snapshots`: `find_snapshots(run_dir)` lists them by the step whose start they record (`ckpt_S.pt` holds the state before step S, `dense_T.pt` the state after step T, i.e. before T + 1), and `load_params(snapshot)` loads the weights of one.
 
 ### `scalars_*.parquet` (index: `step`)
 
@@ -52,7 +57,7 @@ Each stats part covers the steps between two checkpoints and is written atomical
 | --- | --- |
 | `rms`, `absmax`, `mean` | of the tensor's values |
 | `kurt` | kurtosis E[x⁴]/E[x²]² (3 for a Gaussian; large = outliers) |
-| `nonfinite` | count of NaN/Inf elements (summed over micro-steps) |
+| `nonfinite` | count of NaN/Inf elements (summed over micro-steps); for the parameter kinds, 1 if the tensor has any |
 | `chan_ratio` | max per-channel RMS / overall RMS (outlier features; 1 = no outlier channel) |
 | `scale` | FP8 scale used (geometric mean for row/block granularity) |
 | `amax_used` | the amax the scale was computed from (= absmax for current scaling; history for delayed) |
@@ -65,7 +70,7 @@ There are 475 rows per step at depth 8 (see [ARCHITECTURE.md](ARCHITECTURE.md#te
 
 ## Labels (`labels.json`, one per run)
 
-`instab/labels.py` produces these offline from the scalars and tensor stats. Thresholds live in `LabelConfig`; the values used are saved with every label set.
+`analysis/labels.py` produces these offline from the scalars and tensor stats. Thresholds live in `LabelConfig`; the values used are saved with every label set.
 
 | Field | Meaning |
 | --- | --- |
@@ -86,7 +91,7 @@ There are 475 rows per step at depth 8 (see [ARCHITECTURE.md](ARCHITECTURE.md#te
 - **Divergence.** The median-filtered loss ([21] steps) stays more than [1.0] nat above its running minimum until the end of the run, for at least [100] steps. With `--reference`, it is also measured against the median curve of the healthy runs, which catches runs that never learn.
 - **NaN localisation.** Within a step, telemetry rows are recorded in execution order, so the lowest-`idx` non-finite row is the first tensor to overflow. `nonfinite` counts are exact; when the dense ring buffer exists, `dense/` holds the full tensors from just before.
 
-**Mechanism scores.** Each score compares the precursor window [t_fail − 200, t_fail] with the baseline window before it. The score is the max of the pre-window divided by the median of the baseline, taken over tensors, together with *where* (tensor:kind).
+**Mechanism scores.** Each score compares the precursor window [t_fail − 200, t_fail] with the baseline window before it. For each tensor the score is the max over the precursor window divided by the median over the baseline; the reported score is the largest over tensors, together with *where* (tensor:kind). Two exceptions: `attn_entropy_collapse` uses the min over the window and reports the smallest ratio, and `fp8_saturation` / `fp8_underflow` report the largest fraction in the window itself (with the baseline's max alongside).
 
 | Score | Mechanism |
 | --- | --- |
@@ -103,7 +108,7 @@ There are 475 rows per step at depth 8 (see [ARCHITECTURE.md](ARCHITECTURE.md#te
 
 "Fails within n steps" at step t is `steps_to_fail <= n`.
 
-## Run-level tables (`python scripts/label_runs.py ROOTS --out DIR`)
+## Run-level tables (`python analysis/label_runs.py ROOTS --out DIR`)
 
 | File | Rows | Content |
 | --- | --- | --- |
@@ -122,3 +127,4 @@ The aim is to predict failure from **telemetry**, not from knowing which knob we
 4. Split train/test **by run**, never by step, and preferably by (family, severity) group as well: hold out whole groups to test transfer. Seeds of the same config are near-duplicates.
 5. `crashed` runs are infrastructure failures. Exclude them; don't label them as healthy.
 6. Recovered spikes are a useful hard-negative class: something went wrong but the run survived.
+7. A snapshot metric over an interval [a, b], such as update coherence, describes the run up to step b. Use it as a feature only at steps t ≥ b, and remember that a live monitor would only have the snapshots it chose to keep.

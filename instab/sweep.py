@@ -32,6 +32,7 @@ import subprocess
 import sys
 import time
 import tomllib
+from collections import Counter
 from pathlib import Path
 
 from instab.common import REPO_ROOT, runs_root
@@ -65,8 +66,7 @@ def expand(spec_path: str | Path) -> tuple[str, list[RunConfig]]:
                 slug = "-".join(_slug(v) for v in values)
                 rid = "-".join(x for x in (gid, slug, f"s{seed}") if x)
                 d = apply_overrides(d, [f"seed={seed}", f"run_id='{rid}'"])
-                d.setdefault("experiment", {})
-                d["experiment"] = deep_merge(d["experiment"], {
+                d["experiment"] = deep_merge(d.get("experiment", {}), {
                     "family": g.get("family", [gid]), "severity": dict(point), "sweep": name})
                 cfg = from_dict(RunConfig, d)
                 if not cfg.runs_dir:
@@ -109,7 +109,7 @@ def write_sweep(spec_path: str | Path) -> Path:
 
 
 def read_manifest(sweep_dir: str | Path) -> list[dict]:
-    return [json.loads(line) for line in open(Path(sweep_dir) / "manifest.jsonl")]
+    return [json.loads(line) for line in (Path(sweep_dir) / "manifest.jsonl").read_text().splitlines()]
 
 
 def run_state(sweep_dir: Path, run_id: str) -> str:
@@ -124,11 +124,7 @@ def run_state(sweep_dir: Path, run_id: str) -> str:
 
 def status_table(sweep_dir: str | Path) -> dict[str, int]:
     sweep_dir = Path(sweep_dir)
-    counts: dict[str, int] = {}
-    for e in read_manifest(sweep_dir):
-        s = run_state(sweep_dir, e["run_id"])
-        counts[s] = counts.get(s, 0) + 1
-    return counts
+    return dict(Counter(run_state(sweep_dir, e["run_id"]) for e in read_manifest(sweep_dir)))
 
 
 def run_queue(sweep_dir: str | Path, gpus: list[str], per_gpu: int = 1, max_hours: float = 0.0,
@@ -164,8 +160,8 @@ def run_queue(sweep_dir: str | Path, gpus: list[str], per_gpu: int = 1, max_hour
             resuming = (run_dir / "config.json").exists()
             cmd = [sys.executable, str(REPO_ROOT / "scripts" / "train.py")] + (
                 ["--resume", str(run_dir)] if resuming else ["--config-json", e["config"]])
-            log = open(run_dir / "stdout.log", "a")
-            proc = subprocess.Popen(cmd, cwd=REPO_ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
+            with open(run_dir / "stdout.log", "a") as log:  # the child keeps its own copy of the handle
+                proc = subprocess.Popen(cmd, cwd=REPO_ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
             running[slot] = (proc, e)
             print(f"[{time.strftime('%H:%M:%S')}] start {e['run_id']} on {slot}" + (" (resume)" if resuming else ""),
                   flush=True)

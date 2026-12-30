@@ -12,15 +12,15 @@ Run directory layout (see docs/DATASET.md):
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
 import time
 import traceback
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
-import numpy as np
 import torch
 
 from instab import fp8 as fp8mod
@@ -30,10 +30,10 @@ from instab.checkpoint import (RingBuffer, apply_retention, list_checkpoints, lo
 from instab.common import (atomic_write_json, atomic_write_text, autodetect_device, compute_dtype_for,
                            configure_compile, configure_determinism, resolve_dataset, environment_info, git_diff,
                            runs_root, setup_logging)
-from instab.config import RunConfig, config_from_json, save_config, to_dict, trajectory_hash
+from instab.config import OptimConfig, RunConfig, config_from_json, save_config, trajectory_hash
 from instab.data import BatchSource, TokenFile, val_batches
 from instab.model import build_model
-from instab.telemetry import StatsWriter, Telemetry, foreach_stats, truncate_from
+from instab.telemetry import S, StatsWriter, Telemetry, foreach_stats, truncate_from
 
 log = logging.getLogger("instab")
 
@@ -69,8 +69,13 @@ def wd_multiplier(step: int, num_steps: int, kind: str) -> float:
     return 0.5 * (1 + math.cos(math.pi * step / num_steps)) if kind == "cosine" else 1.0
 
 
+def peak_matrix_lr(o: OptimConfig) -> float:
+    """Peak learning rate of the block matrices, whichever optimiser updates them."""
+    return (o.matrix_lr if o.matrix_optimizer == "muon" else o.adamw_matrix_lr) * o.lr_scale
+
+
 # ----------------------------------------------------------------------------
-# Online failure monitor. Decides only when to stop; labels are computed offline (labels.py).
+# Online failure monitor. Decides only when to stop; labels are computed offline (analysis/labels.py).
 
 @dataclass
 class FailureMonitor:
@@ -122,7 +127,6 @@ class StepOutput:
     step: int
     scalars: dict
     tensor_stats: tuple | None = None
-    extra: dict = field(default_factory=dict)
 
 
 # ----------------------------------------------------------------------------
@@ -169,11 +173,7 @@ class Trainer:
         self.opt = optmod.setup_optimizer(self.model, cfg.optim)
 
         # --- telemetry
-        tc = cfg.telemetry
-        self.tel = Telemetry(self.device, tc.enabled, tc.every)
-        self.tel.want = {"activations": tc.activations, "params": tc.params, "residual": tc.residual,
-                         "attention": tc.attention}
-        self.tel.attention_rows = tc.attention_rows
+        self.tel = Telemetry(self.device, cfg.telemetry)
         self.model.ctx.telemetry = self.tel
         for m in fp8mod.fp8_modules(self.model):
             m.telemetry = self.tel
@@ -223,7 +223,6 @@ class Trainer:
         else:
             prec = "bf16 (FP8 off)"
         mo = o.matrix_optimizer
-        mlr = (o.matrix_lr if mo == "muon" else o.adamw_matrix_lr) * o.lr_scale
         mwd = o.weight_decay if mo == "muon" else o.adamw_matrix_wd
         sub = f", first {n(unique)} used" if c.data.subset_tokens else ""
         lines = [
@@ -234,7 +233,7 @@ class Trainer:
             f" train tokens{sub}",
             f"length     {s.num_steps} steps x {c.data.total_batch_size:,} tokens = {n(tokens)} tokens "
             f"({tokens / unique:.2f} epochs, {tokens / pc['total']:.1f} tokens/param)",
-            f"optimizer  {mo} for block matrices (lr {mlr:.4g}), AdamW for embeddings/head/scalars; "
+            f"optimizer  {mo} for block matrices (lr {peak_matrix_lr(o):.4g}), AdamW for embeddings/head/scalars; "
             f"lr_scale {o.lr_scale:g}, weight decay {mwd:g}"
             + (f", grad clip {o.grad_clip:g}" if o.grad_clip else "") + (f", z-loss {o.z_loss:g}" if o.z_loss else ""),
             f"schedule   warmup {s.warmup_steps} steps, warmdown over last {s.warmdown_ratio:.0%} to "
@@ -249,9 +248,8 @@ class Trainer:
 
     # ------------------------------------------------------------------ state
     def state_dict(self) -> dict:
-        rng = {"torch": torch.get_rng_state(), "numpy": np.random.get_state()}
-        if self.device.type == "cuda":
-            rng["cuda"] = torch.cuda.get_rng_state_all()
+        # No RNG state: nothing in training draws from a global generator (batches and init are seeded
+        # explicitly), so a checkpoint is fully described by the entries below.
         return {
             "format": CHECKPOINT_FORMAT,
             "step": self.step,
@@ -261,7 +259,6 @@ class Trainer:
             "optimizer": self.opt.state_dict(),
             "monitor": self.monitor.state_dict(),
             "loop": {"tokens": self.tokens, "total_time": self.total_time},
-            "rng": rng,
         }
 
     def load_state_dict(self, sd: dict, strict_hash: bool = True) -> None:
@@ -278,10 +275,6 @@ class Trainer:
         self.tokens = sd["loop"]["tokens"]
         self.total_time = sd["loop"]["total_time"]
         self.step = sd["step"]
-        torch.set_rng_state(sd["rng"]["torch"])
-        np.random.set_state(sd["rng"]["numpy"])
-        if "cuda" in sd["rng"] and self.device.type == "cuda":
-            torch.cuda.set_rng_state_all(sd["rng"]["cuda"])
 
     def load_checkpoint(self, step: int, run_dir: str | Path | None = None, strict_hash: bool = True) -> None:
         self.load_state_dict(load_checkpoint(run_dir or self.run_dir, step), strict_hash=strict_hash)
@@ -312,9 +305,7 @@ class Trainer:
         hp = self._set_hparams(step)
         self._call_hooks("step_start", step=step)
 
-        losses = []
-        aux_max = {"logits_absmax": [], "z_max": []}
-        aux_mean = {"logits_rms": [], "z_mean": []}
+        losses, auxes = [], []
         for micro in range(self.grad_accum):
             x, y = self.batches.batch(step, micro)
             tel.begin_micro()
@@ -323,12 +314,10 @@ class Trainer:
             (loss / self.grad_accum).backward()
             tel.end_micro()
             losses.append(loss.detach())
-            for k in aux_max:
-                aux_max[k].append(model.aux[k])
-            for k in aux_mean:
-                aux_mean[k].append(model.aux[k])
+            auxes.append(model.aux)
+        aux = {k: torch.stack([a[k] for a in auxes]) for k in auxes[0]}
 
-        params = [p for p in model.parameters()]
+        params = list(model.parameters())
         names = [self.param_names[p] for p in params]
         grads = [p.grad for p in params]
         grad_norms = torch.stack(torch._foreach_norm([g.float() for g in grads]))
@@ -370,21 +359,22 @@ class Trainer:
             "update_norm": torch.linalg.vector_norm(upd_norms),
             "nonfinite_grads": (~torch.isfinite(grad_norms)).sum().float(),
             "nonfinite_params": (~torch.isfinite(par_norms)).sum().float(),
-            "logits_absmax": torch.stack(aux_max["logits_absmax"]).amax(),
-            "z_max": torch.stack(aux_max["z_max"]).amax(),
-            "logits_rms": torch.stack(aux_mean["logits_rms"]).mean(),
-            "z_mean": torch.stack(aux_mean["z_mean"]).mean(),
+            "logits_absmax": aux["logits_absmax"].amax(), "z_max": aux["z_max"].amax(),
+            "logits_rms": aux["logits_rms"].mean(), "z_mean": aux["z_mean"].mean(),
         }
-        keys = list(dev_scalars)
-        vals = torch.stack([v.float() for v in dev_scalars.values()]).cpu().tolist()  # the one host sync
-        scalars = dict(zip(keys, vals))
-        tstats = tel.end_step()
+        # Scalars and tensor stats travel to the host in a single copy: the one host sync of the step.
+        flat = torch.stack([v.float() for v in dev_scalars.values()])
+        recorded = tel.end_step()
+        if recorded is not None:
+            flat = torch.cat([flat, recorded[1].flatten()])
+        host = flat.cpu().numpy()
+        n = len(dev_scalars)
+        scalars = dict(zip(dev_scalars, host[:n].tolist()))
+        tstats = None if recorded is None else (recorded[0], host[n:].reshape(-1, S))
         dt = time.perf_counter() - t0
         scalars["update_ratio"] = scalars["update_norm"] / scalars["param_norm"] if scalars["param_norm"] else float("nan")
         scalars.update(hp)
-        oc = self.cfg.optim
-        scalars["lr_matrix"] = (oc.matrix_lr if oc.matrix_optimizer == "muon" else oc.adamw_matrix_lr) \
-            * oc.lr_scale * hp["lr_mult"]
+        scalars["lr_matrix"] = peak_matrix_lr(self.cfg.optim) * hp["lr_mult"]
         scalars["dt"] = dt
         self.tokens += self.cfg.data.total_batch_size
         scalars["tokens"] = self.tokens
@@ -504,17 +494,17 @@ class Trainer:
                 self._event("stopped", reason=self.monitor.stop_reason, at_step=self.monitor.stop_step)
         except BaseException as e:  # noqa: BLE001  record crashes (OOM, bugs, preemption) distinctly from instability
             self._event("crash", error=repr(e), traceback=traceback.format_exc())
-            try:
+            with contextlib.suppress(Exception):
                 self.writer.flush()
-            except Exception:
-                pass
             self._status("crashed", error=repr(e))
             raise
-        cc = cfg.checkpoint
         # A paused run will continue later, and any of its checkpoints may yet fall inside the
         # pre-failure window, so retention waits until the run really ends.
-        deleted = [] if state == "paused" else apply_retention(self.run_dir, cc.retention, cc.keep_every, cc.pre_failure_window,
-                                  self.monitor.stop_step)
+        deleted = []
+        if state != "paused":
+            cc = cfg.checkpoint
+            deleted = apply_retention(self.run_dir, cc.retention, cc.keep_every, cc.pre_failure_window,
+                                      self.monitor.stop_step)
         if deleted:
             self._event("retention", deleted=deleted)
         self._status(state)
@@ -539,7 +529,3 @@ def human_count(x: float) -> str:
 def data_identity(meta: dict) -> dict:
     """What must match for two runs to see the same tokens (the folder's location may differ)."""
     return {k: meta.get(k) for k in ("vocab_size", "train_tokens", "tokenizer_digest", "source")}
-
-
-def config_summary(cfg: RunConfig) -> str:
-    return json.dumps(to_dict(cfg), indent=1)

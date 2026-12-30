@@ -3,9 +3,9 @@ Offline labelling of runs: did a run fail, how, when, and where did it start.
 
 Labels are a pure function of a run's logged statistics (stats/*.parquet), status.json and
 config.json, so the definitions can be changed and every run relabelled without retraining
-(scripts/label_runs.py). The online FailureMonitor only decides when to stop a run.
+(analysis/label_runs.py). The online FailureMonitor only decides when to stop a run.
 
-Per run (RunLabels.to_dict(), written to labels.json):
+Per run (a RunLabels, written to labels.json):
 
   outcome        healthy | nan_inf | diverged | unrecovered_spike | crashed | incomplete
   failure_mode   how it failed:
@@ -89,9 +89,6 @@ class RunLabels:
     family: list[str] = field(default_factory=list)
     severity: dict = field(default_factory=dict)
     label_config: dict = field(default_factory=dict)
-
-    def to_dict(self) -> dict:
-        return asdict(self)
 
 
 # ----------------------------------------------------------------------------
@@ -231,13 +228,10 @@ def mechanism_scores(scal: pd.DataFrame, tens: pd.DataFrame | None, t_fail: int,
     base_s = scal.loc[(scal.index >= t_fail - 3 * W) & (scal.index < t_fail - W)]
     if len(base_s) < 10:
         base_s = scal.loc[(scal.index >= cfg.warmup_ignore) & (scal.index < t_fail - W)]
-    out = {
-        "grad_norm_ratio": {"score": _ratio(pre_s["grad_norm"], base_s["grad_norm"])},
-        "update_ratio_ratio": {"score": _ratio(pre_s["update_ratio"], base_s["update_ratio"])},
-        "param_norm_ratio": {"score": _ratio(pre_s["param_norm"], base_s["param_norm"])},
-        "output_logit_ratio": {"score": _ratio(pre_s["logits_absmax"], base_s["logits_absmax"])},
-        "z_max_ratio": {"score": _ratio(pre_s["z_max"], base_s["z_max"])},
-    }
+    out = {name: {"score": _ratio(pre_s[col], base_s[col])}
+           for name, col in (("grad_norm_ratio", "grad_norm"), ("update_ratio_ratio", "update_ratio"),
+                             ("param_norm_ratio", "param_norm"), ("output_logit_ratio", "logits_absmax"),
+                             ("z_max_ratio", "z_max"))}
     if tens is None or not len(tens):
         return out
     pre = tens[(tens["step"] >= t_fail - W) & (tens["step"] <= t_fail)]
@@ -353,11 +347,11 @@ def label_run(run_dir: str | Path, cfg: LabelConfig | None = None, reference: np
 
     if nan is not None:
         lab.outcome = "nan_inf"
-        precursors = [e.start for e in unrecovered] + ([div.start] if div else [])
-        if div is not None and (not unrecovered or div.start <= min(e.start for e in unrecovered)):
+        # The earliest precursor sets the mode and the onset (spikes are in step order).
+        if div is not None and (not unrecovered or div.start <= unrecovered[0].start):
             lab.failure_mode, lab.t_fail = "divergence_then_nan", div.start
         elif unrecovered:
-            lab.failure_mode, lab.t_fail = "spike_then_nan", min(precursors)
+            lab.failure_mode, lab.t_fail = "spike_then_nan", unrecovered[0].start
         else:
             lab.failure_mode, lab.t_fail = "sudden_nan", nan["step"]
     elif div is not None:
@@ -384,26 +378,22 @@ def label_run(run_dir: str | Path, cfg: LabelConfig | None = None, reference: np
 
 def write_labels(run_dir: str | Path, cfg: LabelConfig | None = None, reference=None) -> RunLabels:
     lab = label_run(run_dir, cfg, reference)
-    (Path(run_dir) / "labels.json").write_text(json.dumps(lab.to_dict(), indent=2, default=_json_default))
+    (Path(run_dir) / "labels.json").write_text(json.dumps(asdict(lab), indent=2, default=_json_default))
     return lab
 
 
 def _json_default(o):
-    if isinstance(o, (np.integer,)):
-        return int(o)
-    if isinstance(o, (np.floating,)):
-        return float(o)
-    return str(o)
+    return o.item() if isinstance(o, np.generic) else str(o)
 
 
 def per_step_targets(scal: pd.DataFrame, lab: RunLabels) -> pd.DataFrame:
-    """Per-step prediction targets for Phase 2: steps until the failure onset (inf for healthy runs or
-    after the onset). P(failure within n steps) at step t is then `steps_to_fail <= n`."""
+    """Per-step prediction targets for Phase 2: steps until the failure onset (inf for healthy runs; NaN
+    after the onset, so those steps are left out of training). P(failure within n steps) at step t is then
+    `steps_to_fail <= n`."""
     out = pd.DataFrame(index=scal.index)
     if lab.failed and lab.t_fail is not None:
         stf = lab.t_fail - out.index.to_numpy()
-        out["steps_to_fail"] = np.where(stf > 0, stf, np.where(stf == 0, 0, -1)).astype(float)
-        out.loc[out["steps_to_fail"] < 0, "steps_to_fail"] = np.nan  # after onset: excluded from training targets
+        out["steps_to_fail"] = np.where(stf >= 0, stf, np.nan)
     else:
         out["steps_to_fail"] = np.inf
     spike = np.zeros(len(out), dtype=bool)

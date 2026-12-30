@@ -9,6 +9,8 @@ Commands assume the repo root and an activated venv (`source .venv/bin/activate`
 python -m pytest -q                   # ~1 min; -m "not slow" skips the sweep-queue test
 ```
 
+Tiny training runs on a laptop, and setup on Windows and macOS: [LOCAL_TRAINING.md](LOCAL_TRAINING.md).
+
 ## 2. GPU machine setup
 
 First time on an AWS box? The step-by-step walkthrough (bash, tmux, S3 sync) is in the README: [First run on an AWS GPU box](../README.md#first-run-on-an-aws-gpu-box). The GPU needs compute capability ≥ 8.0 (bf16); a T4 or V100 will not run.
@@ -18,8 +20,9 @@ Pick one GPU type and keep it for the whole project ([BUDGET.md](BUDGET.md)).
 ```bash
 git clone <repo> && cd <repo>
 ./setup.sh gpu && source .venv/bin/activate   # torch 2.11 + CUDA 12.8 (driver >= 570), `kernels` for FA3 on Hopper
-export INSTAB_DATA_DIR=/workspace/data    # prepared datasets (default ~/.cache/instab)
-export INSTAB_RUNS_DIR=/workspace/runs    # run outputs (default ./runs); put both on the big disk
+export INSTAB_DATA_DIR=~/.cache/instab    # prepared datasets (this is the default)
+export INSTAB_RUNS_DIR=$PWD/runs          # run outputs (the default); the commands below use it
+# If the instance has a separate large data disk, point both at it instead.
 python -m pytest -q -m gpu                # scaled_mm vs emulated FP8 cross-check (needs FP8 hardware)
 python -m pytest -q                       # everything else
 ```
@@ -84,11 +87,11 @@ python scripts/train.py --resume $INSTAB_RUNS_DIR/try1                    # cont
 ## 6. Labels and the dataset
 
 ```bash
-python scripts/label_runs.py $INSTAB_RUNS_DIR/pilot_lr $INSTAB_RUNS_DIR/pilot_fp8 --out datasets/pilot
-python scripts/label_runs.py ... --reference --set spike_k=5           # stricter labels, use healthy curve
+python analysis/label_runs.py $INSTAB_RUNS_DIR/pilot_lr $INSTAB_RUNS_DIR/pilot_fp8 --out datasets/pilot
+python analysis/label_runs.py ... --reference --set spike_k=5           # stricter labels, use healthy curve
 ```
 
-Labelling is cheap and idempotent. Re-run it whenever `labels.py` changes. See [DATASET.md](DATASET.md) for the schema.
+Labelling is cheap and idempotent. Re-run it whenever `analysis/labels.py` changes. See [DATASET.md](DATASET.md) for the schema, and [ANALYSIS.md](ANALYSIS.md) for the plotting and snapshot tools (they run on a laptop too).
 
 Quick look at a pilot:
 
@@ -103,18 +106,19 @@ The pilot is looking for groups where `failed` is mixed or high **and** `t_fail`
 ## 7. Replay (dense data around a failure)
 
 ```bash
-python scripts/replay.py $INSTAB_RUNS_DIR/pilot_lr/A-4-s0 --start 1400 --end 1500 --dump-dense /workspace/dense/A-4-s0
+python scripts/replay.py $INSTAB_RUNS_DIR/pilot_lr/A-4-s0 --start 1400 --end 1500 --dump-dense                 # params, grads, optimizer
+python scripts/replay.py $INSTAB_RUNS_DIR/pilot_lr/A-4-s0 --start 1400 --end 1500 --dump-dense --params-only   # weights only
 ```
 
-This retrains from the nearest checkpoint ≤ start and checks every step against the record (`--no-verify` to skip). With `--dump-dense DIR` it saves params, grads and optimizer state after every step to `DIR/dense_XXXXXX.pt`, in the same layout as the ring-buffer dump. That is about 0.7 GB per step, so keep the window short. For custom captures, call `instab.replay.replay(run_dir, start, end, hooks={...})` from Python. See `dense_dump_hook` for the hook signature.
+This retrains from the nearest checkpoint ≤ start and checks every step against the record (`--no-verify` to skip). With `--dump-dense` it saves the state after every step from `--start` to `--end` to `<run>/dense/replay/dense_XXXXXX.pt` (or `--dump-dense DIR`), in the same layout as the ring-buffer dump. That is about 0.7 GB per step, or 0.16 GB with `--params-only`, so keep the window short. Sync the run afterwards (§8): `analysis/plot_updates.py` picks these files up as snapshots ([ANALYSIS.md](ANALYSIS.md#9-full-snapshots-how-the-weights-moved)). For custom captures, call `instab.replay.replay(run_dir, start, end, hooks=[...])` from Python. See `dense_dump_hook` for the hook signature.
 
 ## 8. Syncing results
 
-Telemetry is small and is the dataset; checkpoints are large and only make replay cheaper.
+Telemetry is small and is the dataset; checkpoints are large and only make replay cheaper. `BUCKET` and `REGION` are set as in the README's [AWS walkthrough](../README.md#first-run-on-an-aws-gpu-box).
 
 ```bash
-rclone copy $INSTAB_RUNS_DIR remote:instab/runs --exclude 'checkpoints/**' --exclude 'dense/**'   # often
-rclone copy $INSTAB_RUNS_DIR remote:instab/runs --include 'checkpoints/**' --include 'dense/**'   # when runs finish
+aws s3 sync $INSTAB_RUNS_DIR s3://$BUCKET/runs --exclude '*/checkpoints/*' --exclude '*/dense/*' --region $REGION   # often
+aws s3 sync $INSTAB_RUNS_DIR s3://$BUCKET/runs --region $REGION      # when runs finish: adds checkpoints and dense dumps
 ```
 
 Before shutting a rented box down: `sweep status` should show nothing `running`, and both syncs should be done.
@@ -129,6 +133,5 @@ Before shutting a rented box down: `sweep status` should show nothing `running`,
 | `checkpoint was produced by a different trajectory config` on resume | The config changed in a way that affects numerics. Start a new run instead. |
 | `checkpoint was trained on different data` | `data.dataset` now points at a different prepared dataset than the run started with. |
 | `no prepared dataset at ...` | Run `scripts/prepare_data.py` for that name, or check `INSTAB_DATA_DIR` (`prepare_data.py --list`). |
-| Segfault when torch and pyarrow are both imported | Seen with uv's standalone Python builds in a flatpak sandbox: pyarrow's OpenSSL loads a system PKCS#11 engine. `export OPENSSL_CONF=/dev/null` works around it; a venv from the system Python (`setup.sh`) doesn't have the problem. |
 | Many `torch._dynamo` recompiles | Expected once per FP8 layer shape; the limit is raised to 64 in `configure_compile`. |
 | Replay mismatches only on a different machine | Expected. Replay needs the same GPU type and software stack (`env.json`). |

@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from instab.labels import LabelConfig, RunLabels, label_run, write_labels
+from analysis.labels import LabelConfig, RunLabels, label_run, write_labels
 from instab.telemetry import load_scalars, load_tensor_stats
 
 
@@ -68,11 +68,10 @@ def healthy_reference(labels: list[RunLabels], run_dirs: list[Path]) -> np.ndarr
 def build_dataset(roots, out: str | Path, cfg: LabelConfig | None = None, use_reference: bool = False,
                   write_run_labels: bool = True) -> pd.DataFrame:
     run_dirs = find_runs(roots)
-    labels = [write_labels(rd, cfg) if write_run_labels else label_run(rd, cfg) for rd in run_dirs]
-    if use_reference:
-        ref = healthy_reference(labels, run_dirs)
-        if ref is not None:
-            labels = [write_labels(rd, cfg, ref) if write_run_labels else label_run(rd, cfg, ref) for rd in run_dirs]
+    label = write_labels if write_run_labels else label_run
+    labels = [label(rd, cfg) for rd in run_dirs]
+    if use_reference and (ref := healthy_reference(labels, run_dirs)) is not None:
+        labels = [label(rd, cfg, ref) for rd in run_dirs]
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     rows, events, mechs = [], [], []

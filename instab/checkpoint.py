@@ -6,8 +6,9 @@ Convention: the checkpoint "at step s" holds the state *before* training step s 
 twin of any run can start from identical weights.
 
 A checkpoint holds everything replay needs: model state (including FP8 amax histories,
-which are module buffers), optimizer state, RNG states, failure-monitor state and loop
-state. Data position is the step number itself (see data.py).
+which are module buffers), optimizer state, failure-monitor state and loop state. No RNG
+state is needed: batches are a function of the step number (see data.py) and nothing else
+draws random numbers.
 """
 
 from __future__ import annotations
@@ -107,7 +108,20 @@ def diff_fingerprints(a: dict[str, str], b: dict[str, str]) -> list[str]:
 
 
 # ----------------------------------------------------------------------------
-# Ring buffer of dense states (dumped when a run fails)
+# Dense states: full tensors, written to dense_XXXXXX.pt by the ring buffer and by replay
+
+def dense_tensors(model, optimizer=None, param_names=None, grads: bool = True) -> dict[str, torch.Tensor]:
+    """{"param/<name>", "grad/<name>", "opt_m/<name>", "opt_v/<name>": tensor}, the layout of dense_*.pt files."""
+    out = {}
+    for n, p in model.named_parameters():
+        out[f"param/{n}"] = p.detach()
+        if grads and p.grad is not None:
+            out[f"grad/{n}"] = p.grad.detach()
+    if optimizer is not None:
+        for n, kind, t in optimizer.state_tensors(param_names):
+            out[f"{kind}/{n}"] = t.detach()
+    return out
+
 
 class RingBuffer:
     """Keeps the last `size` dense states (params, grads, optimizer state) in pinned CPU memory.
@@ -126,22 +140,11 @@ class RingBuffer:
         self.stream = torch.cuda.Stream(self.device) if self.cuda else None
         self.event = torch.cuda.Event() if self.cuda else None
 
-    def _collect(self, named_params, optimizer, param_names) -> dict[str, torch.Tensor]:
-        out = {}
-        for n, p in named_params:
-            out[f"param/{n}"] = p.detach()
-            if self.grads and p.grad is not None:
-                out[f"grad/{n}"] = p.grad.detach()
-        if self.optimizer and optimizer is not None:
-            for n, kind, t in optimizer.state_tensors(param_names):
-                out[f"{kind}/{n}"] = t.detach()
-        return out
-
     @torch.no_grad()
     def snapshot(self, step: int, model, optimizer, param_names) -> None:
         if self.size <= 0:
             return
-        tensors = self._collect(model.named_parameters(), optimizer, param_names)
+        tensors = dense_tensors(model, optimizer if self.optimizer else None, param_names, self.grads)
         slot = self.slots[self.pos % self.size]
         self.pos += 1
         bufs = slot["bufs"]

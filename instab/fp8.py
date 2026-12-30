@@ -13,10 +13,11 @@ the recipes needed for failure family B:
 Backends
 --------
 emulated (default): values are really rounded to FP8 (round-to-nearest-even onto the FP8 grid,
-with saturation and subnormals, bitwise equal to a torch.float8_* cast), then dequantised and multiplied with a bf16 GEMM (pow2 scales) or fp32/TF32 GEMM (other
-scales), both accumulating in fp32. Dequantised FP8 values are exactly representable in
-bf16/TF32, so this matches a hardware FP8 GEMM with fp32 accumulation up to summation
-order. It supports every recipe and runs on any device, including CPU for tests.
+with saturation and subnormals, bitwise equal to a torch.float8_* cast), then dequantised and
+multiplied with a bf16 GEMM (pow2 scales) or fp32/TF32 GEMM (other scales), both accumulating in
+fp32. Dequantised FP8 values are exactly representable in bf16/TF32, so this matches a hardware
+FP8 GEMM with fp32 accumulation up to summation order. It supports every recipe and runs on any
+device, including CPU for tests.
 
 scaled_mm: torch._scaled_mm on FP8 hardware (Ada/Hopper/Blackwell), tensor or row scaling.
 Use it to cross-check the emulation on the target GPU (tests/test_fp8.py::test_scaled_mm_matches_emulated).
@@ -45,10 +46,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from instab.config import FP8Config
-from instab.telemetry import STAT_COLS
+from instab.telemetry import act_stats, stat_vector
 
 FP8_DTYPES = {"e4m3": torch.float8_e4m3fn, "e5m2": torch.float8_e5m2}
 _MANTISSA_BITS = {torch.float8_e4m3fn: 3, torch.float8_e5m2: 2}
+EPS = 1e-12  # floor on amax, avoids division by zero for all-zero tensors (e.g. zero-initialised projections)
+ROLE_KIND = {"input": "act_in", "weight": "w_q", "grad": "grad_out"}
 
 
 def saturation_threshold(fp8_dtype: torch.dtype) -> float:
@@ -57,8 +60,6 @@ def saturation_threshold(fp8_dtype: torch.dtype) -> float:
     fmax = torch.finfo(fp8_dtype).max
     ulp = 2.0 ** (math.floor(math.log2(fmax)) - _MANTISSA_BITS[fp8_dtype])
     return fmax + ulp / 2
-EPS = 1e-12  # floor on amax, avoids division by zero for all-zero tensors (e.g. zero-initialised projections)
-ROLE_KIND = {"input": "act_in", "weight": "w_q", "grad": "grad_out"}
 
 _COMPILE = False
 _compiled_cache: dict = {}
@@ -107,15 +108,8 @@ def _quantize_impl(x: torch.Tensor, fp8_dtype: torch.dtype, granularity: str, bl
     fp8_max = torch.finfo(fp8_dtype).max
     R, C = x.shape
     xf = x.float()
-    if granularity == "block":
-        xb = xf.reshape(R, C // block, block)
-        cur_amax = xb.abs().amax(dim=-1, keepdim=True)
-    elif granularity == "row":
-        xb = xf
-        cur_amax = xf.abs().amax(dim=-1, keepdim=True)
-    else:
-        xb = xf
-        cur_amax = xf.abs().amax()
+    xb = xf.reshape(R, C // block, block) if granularity == "block" else xf
+    cur_amax = xf.abs().amax() if granularity == "tensor" else xb.abs().amax(dim=-1, keepdim=True)
 
     if hist is not None:
         hist_amax = hist.amax() if amax_mode == "max" else hist[0]
@@ -139,27 +133,18 @@ def _quantize_impl(x: torch.Tensor, fp8_dtype: torch.dtype, granularity: str, bl
 
     stats = None
     if want_stats:
-        nan = torch.full((), float("nan"), device=x.device)
-        sq = xf * xf
-        ms = sq.mean()
-        chan_ms = sq.mean(dim=0)
         nonzero = xf != 0
         err = deq - xf
-        x_norm2 = sq.sum()
-        s = {
-            "rms": ms.sqrt(),
-            "absmax": cur_amax.amax(),
-            "mean": xf.mean(),
-            "kurt": (sq * sq).mean() / (ms * ms),
-            "nonfinite": (~torch.isfinite(xf)).sum().float(),
-            "chan_ratio": (chan_ms.amax() / chan_ms.mean()).sqrt(),
+        x_norm2 = (xf * xf).sum()
+        s = act_stats(xf)
+        s.update({
             "scale": torch.exp2(torch.log2(scale).mean()),  # geometric mean over rows/blocks
             "amax_used": amax_used.amax(),
             "sat_frac": (xs.abs() >= saturation_threshold(fp8_dtype)).float().mean(),
             "underflow_frac": (nonzero & (deq == 0)).sum().float() / nonzero.sum().clamp_min(1).float(),
             "qerr": torch.where(x_norm2 > 0, ((err * err).sum() / x_norm2).sqrt(), torch.zeros_like(x_norm2)),
-        }
-        stats = torch.stack([s[c].float() if c in s else nan for c in STAT_COLS])
+        })
+        stats = stat_vector(s)
     return q, inv_scale, deq.to(mm_dtype), stats
 
 
@@ -198,7 +183,6 @@ class _FP8LinearFn(torch.autograd.Function):
             ctx.save_for_backward(qx.q, qx.inv, qw.q, qw.inv)
         else:
             ctx.save_for_backward(x, w)
-        ctx.w_dtype = w.dtype
         return out
 
     @staticmethod
@@ -208,12 +192,12 @@ class _FP8LinearFn(torch.autograd.Function):
         qg = mod.quant(g, "grad")
         if mod.cfg.granularity == "tensor":
             xq, xinv, wq, winv = ctx.saved_tensors
-            mm_dtype = mod.mm_dtype
-            qx = QTensor(xq, xinv, (xq.to(torch.float32) * xinv).to(mm_dtype))
-            qw = QTensor(wq, winv, (wq.to(torch.float32) * winv).to(mm_dtype))
-            qwt = QTensor(wq.t().contiguous(), winv, qw.deq.t())
-            qgt = QTensor(qg.q.t().contiguous(), qg.inv, qg.deq.t())
-            qxt = QTensor(xq.t().contiguous(), xinv, qx.deq.t())
+
+            def transposed(q, inv, deq):  # with one scale per tensor, transposing needs no requantisation
+                return QTensor(q.t().contiguous(), inv, deq.t())
+            qwt = transposed(wq, winv, (wq.float() * winv).to(mod.mm_dtype))
+            qgt = transposed(qg.q, qg.inv, qg.deq)
+            qxt = transposed(xq, xinv, (xq.float() * xinv).to(mod.mm_dtype))
         else:
             x, w = ctx.saved_tensors
             qwt = mod.quant(w.t(), "weight", record=False)

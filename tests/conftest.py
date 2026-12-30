@@ -1,5 +1,3 @@
-
-
 import pytest
 
 from instab.config import load_config

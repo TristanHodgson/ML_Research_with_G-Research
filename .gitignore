@@ -225,3 +225,4 @@ datasets/
 *.pt
 
 CLAUDE.md
+plots/

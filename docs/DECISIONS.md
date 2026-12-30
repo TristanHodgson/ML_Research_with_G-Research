@@ -64,7 +64,7 @@ PLAN: "one row per (run, step, tensor)". We store one row per (run, step, tensor
 
 The user does not want uv. `setup.sh cpu|gpu` runs `python -m venv`, installs torch from the PyTorch index that matches the machine (CPU or CUDA 12.8), then runs `pip install -e .`. torch has to come first: PyPI's default Linux wheel is a CUDA 13 build, which is a 3 GB download on a laptop and needs a newer driver than most rented GPUs have.
 
-There is no lock file. Instead, every run records the exact version of every installed package in `env.json`, and `setup.sh` writes `pip freeze` to `.venv/requirements-frozen.txt`. That is enough to rebuild the environment of any run. (Side effect: the torch+pyarrow segfault seen earlier came from uv's standalone Python build, so it is gone.)
+There is no lock file. Instead, every run records the exact version of every installed package in `env.json`, and `setup.sh` writes `pip freeze` to `.venv/requirements-frozen.txt`. That is enough to rebuild the environment of any run.
 
 ## D12. One obvious way to change a run
 
@@ -78,7 +78,6 @@ Usability requirement from the user: changing training data, dataset, learning r
 - **Allowed values.** Every setting's allowed values live in `config.ALLOWED`, used by `validate()` (which reports every bad value at once, by name) and printed by `--show-config`; the README table quotes them.
 - **Path vs. identity.** `data.dataset` is a name or path, so it stays out of the trajectory hash and a dataset can live anywhere on a machine. Its identity (vocab, token count, tokenizer digest, source) is instead stored in every checkpoint and checked on resume and replay.
 
-
 ## D13. FP8 rounding is done with fp32 arithmetic, so compiled emulation runs on Ampere
 
 The first GPU run (A10G, sm_86) failed while compiling the quantiser: Triton only emits E4M3 casts on sm_89+ (Ada/Hopper), so D1's "hardware freedom" did not hold with `runtime.compile = true`. That also ruled out the A100.
@@ -86,3 +85,14 @@ The first GPU run (A10G, sm_86) failed while compiling the quantiser: Triton onl
 The quantiser now rounds to the FP8 grid with `round_to_fp8_grid` (exponent bits give a power-of-two ulp, then `round` half to even, with saturation and subnormals as before). These are fp32/int32 ops only, and every step is exact. `deq` and the stats come from these grid values. The FP8 storage tensor `q` is cast inside the graph where the device supports it (CPU, sm_89+). On older GPUs it leaves the graph as bf16, which holds every FP8 value exactly, and is cast eagerly. That costs one small extra kernel per quantisation.
 
 **Numerics unchanged.** `tests/test_fp8.py::test_round_to_fp8_grid_matches_torch_cast` checks the rounding against torch's cast, bitwise: every FP8 value, every tie, their fp32 neighbours and 200k random values. Runs from before and after this change are bitwise identical on the same hardware, so the trajectory hash did not change.
+
+## D14. No RNG state in checkpoints; one host transfer per step
+
+- **RNG state.** Checkpoints used to store the global torch/numpy/CUDA RNG states and restore them on load. Nothing in training draws from those generators: batches, shocks and the initialisation are all seeded explicitly (D3), which PLAN.md's checkpoint update already relies on. The states were dead weight and contradicted the docs, so they are gone. Older checkpoints still load (the extra entry is ignored), and replaying a run recorded before the change is bitwise identical.
+- **Host sync.** The trainer copied the step's scalars and its tensor statistics to the host in two separate transfers. They now go in one, which is what ARCHITECTURE.md's "one host sync per step" principle promised. Numerics and every recorded value are unchanged.
+
+## D15. Analysis is its own package; the first snapshot metric is update coherence
+
+- **Split.** Training and analysis scripts used to share `scripts/`, and the labelling code lived in the training package. The people building on the analysis rarely need to touch training, so everything that only *reads* run directories now lives in `analysis/`: `labels.py` and `dataset.py` (moved from `instab/`), `label_runs.py` and `plot_run.py` (moved from `scripts/`), shared helpers, the new snapshot tools and its settings file (was `configs/analysis/plot_run.toml`). `instab/`, `scripts/` and `configs/` are training only. `analysis` is installed next to `instab` (`pip install -e .`), so notebooks can import it; an environment from before the split needs that command once.
+- **Snapshots.** Until now no analysis used the full snapshots (checkpoints, ring-buffer dumps), although keeping them is the basis of the checkpoint-and-replay design. `analysis/snapshots.py` finds and loads them under one step convention (a snapshot's step is the step whose start it records: `ckpt_S` = S, `dense_T` = T + 1), and `scripts/replay.py --dump-dense --params-only` writes extra ones to `dense/replay/`, where they are found automatically.
+- **Metric.** Update coherence, `|W_b − W_a| / Σ_{t=a}^{b−1} |ΔW_t|` per parameter and for all parameters together. Why this one: it is about the updates; it needs both data sources (the displacement only exists in the snapshots, the path length only in the per-step telemetry), so it shows what the snapshots add; it is cheap (no SVD) and has natural reference points (1 = straight drift, 1/√n = random walk, below = oscillation, as at the edge of stability); and it works at whatever resolution snapshots exist, from 1000-step checkpoints to replayed single steps. Whether it carries warning signal before real failures is not known yet; the pilot will tell. Spectral metrics of the weights (largest singular value, stable rank) are the natural next ones and use the same loader.

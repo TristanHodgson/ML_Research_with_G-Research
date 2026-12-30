@@ -67,7 +67,7 @@ nanoChat is Andrej Karpathy's small, modern GPT. It differs from the textbook (G
 | Zero-initialised output projections | Both `c_proj` matrices start at 0, so each block starts as "do nothing" | – | `model.zero_init_proj` |
 | Muon optimiser | Orthogonalised-momentum updates for the block matrices; AdamW for the rest | `opt_m`, `opt_v` | `optim.matrix_optimizer` |
 
-**Watch out at step 0.** The `c_proj` weights are zero at initialisation, so their `w_q` statistics on the first step are degenerate (absmax 0, scale at its floor). Their `act_in` and the attention statistics are also unusual until the blocks start contributing.
+**Watch out at step 0.** The `c_proj` weights are zero at initialisation, so their `w_q` statistics on the first step are degenerate (absmax 0, and a huge scale, because amax is floored at 10⁻¹²). Their `act_in` and the attention statistics are also unusual until the blocks start contributing.
 
 ## Every recorded tensor
 

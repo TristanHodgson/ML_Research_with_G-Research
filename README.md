@@ -1,13 +1,13 @@
 # ML_Research_with_G-Research
 
-Research project on predicting numerical precision in ML models. Supervised and sponsored by G-Research, hosted at Oxford Edge.
+Research project on predicting numerical instability when training ML models in low precision. Supervised and sponsored by G-Research, hosted at Oxford Edge.
 
 ## Project Plan
 
 We want to develop a way of predicting numerical instability when training Machine Learning Models (specifically LLMs) in low precision.
 
-1. Train lots of NanoChat models at low precision. We want to tune our training parameters so that a relatively large proportion of our training runs fail due to numerical instability. We will record all of the model tensors and weight updates at each epoch and the cause of the failure.
-2. We will train some classifiers to predict numerical instability $n$ steps in advance. This will be trained on the training runs from step one, using relevant statistics derived from the tensors and updates
+1. Train lots of NanoChat models at low precision. We want to tune our training parameters so that a relatively large proportion of our training runs fail due to numerical instability. We will record all of the model tensors and weight updates at each step and the cause of the failure.
+2. We will train some classifiers to predict numerical instability $n$ steps in advance. This will be trained on the training runs from step one, using relevant statistics derived from the tensors and updates.
 3. We will use this classifier to understand the reasons for failure and then develop either a simple heuristic or a much simpler model. We do this step so that our method of detecting instability is much faster to run, we hope that this means we will not increase total training time by too much.
 4. We will integrate the model from step three into an automatic wrapper in PyTorch so that numerical instability can be detected in advance and the user alerted that they may need to make adjustments.
 5. We want to build a live dashboard of training progress that shows probabilities of training instability as they appear.
@@ -17,11 +17,19 @@ The detailed plan is in [PLAN.md](PLAN.md).
 
 ## Using the code
 
-`instab/` trains small nanoChat language models (about 50M parameters) in FP8 and records everything needed for step 1:
+The code trains small nanoChat language models (about 50M parameters) in FP8 and records everything needed for step 1:
 
 - per-step statistics of every tensor, in Parquet files;
 - checkpoints that replay bit-for-bit;
 - after the fact, a label saying whether the run failed, how and when.
+
+It has two halves, and work on the analysis never needs changes to the training half.
+
+| Folder | What it is for |
+| --- | --- |
+| `instab/`, `scripts/`, `configs/` | **Training**: the model, FP8, telemetry, checkpoints, sweeps (needs a GPU for real runs) |
+| `analysis/` | **Looking at runs**: labels, the dataset tables, plots, metrics from full snapshots (a laptop is enough; [docs/ANALYSIS.md](docs/ANALYSIS.md)) |
+| `tests/`, `docs/` | Tests for both halves; documentation (table at the end) |
 
 ### 1. Install (once per machine)
 
@@ -128,17 +136,19 @@ python scripts/train.py --config configs/example.toml --run-id ex1 seed=1
 ### 4. Look at the results
 
 ```bash
-python scripts/label_runs.py runs/my-run --out datasets/mine     # labels: failed? how? when? which tensor?
+python analysis/label_runs.py runs/my-run --out datasets/mine    # labels: failed? how? when? which tensor?
+python analysis/plot_run.py runs/my-run                          # plots of every recorded signal
+python analysis/plot_updates.py runs/my-run                      # update coherence, from the full snapshots
 ```
 
 ```python
 import pandas as pd
-from instab.dataset import load_stats
+from analysis.dataset import load_stats
 scalars, tensors = load_stats("runs/my-run")      # per-step loss, grad norm, ...; per-tensor statistics
 pd.read_parquet("datasets/mine/runs.parquet")     # one row per run: outcome, failure mode, t_fail, ...
 ```
 
-[docs/DATASET.md](docs/DATASET.md) describes every file and column.
+[docs/DATASET.md](docs/DATASET.md) describes every file and column, and [docs/ANALYSIS.md](docs/ANALYSIS.md) the analysis tools.
 
 ### 5. Many runs at once (sweeps)
 
@@ -149,7 +159,7 @@ python scripts/sweep.py list configs/sweeps/pilot_lr.toml           # preview th
 python scripts/sweep.py make configs/sweeps/pilot_lr.toml
 python scripts/sweep.py run runs/pilot_lr --gpus 0 --per-gpu 2 --max-hours 6   # safe to stop and restart
 python scripts/sweep.py status runs/pilot_lr
-python scripts/label_runs.py runs/pilot_lr --out datasets/pilot_lr
+python analysis/label_runs.py runs/pilot_lr --out datasets/pilot_lr
 ```
 
 Before the first sweep on a new GPU, run `python scripts/check_determinism.py --price-per-hour 2.0`. It checks that replay is exact and measures the cost per run. See [docs/RUNBOOK.md](docs/RUNBOOK.md).
@@ -221,7 +231,7 @@ This uses [configs/base.toml](configs/base.toml) unchanged. Add `section.key=val
 **6. Label the run and look at it**
 
 ```bash
-python scripts/label_runs.py runs/first-base --out datasets/first
+python analysis/label_runs.py runs/first-base --out datasets/first
 python -c "import pandas as pd; print(pd.read_parquet('datasets/first/runs.parquet').T)"
 ```
 
@@ -231,15 +241,24 @@ python -c "import pandas as pd; print(pd.read_parquet('datasets/first/runs.parqu
 # Telemetry, config and labels: small, and this is the dataset
 aws s3 sync runs/first-base s3://$BUCKET/runs/first-base --exclude 'checkpoints/*' --exclude 'dense/*' --region $REGION
 aws s3 sync datasets/first s3://$BUCKET/datasets/first --region $REGION
-# Checkpoints: large, only needed for replay
-aws s3 sync runs/first-base/checkpoints s3://$BUCKET/runs/first-base/checkpoints --region $REGION
+# Full snapshots (checkpoints, and dense dumps if the run failed): large; for replay and analysis/plot_updates.py
+aws s3 sync runs/first-base s3://$BUCKET/runs/first-base --region $REGION
 ```
 
 `sync` skips files that are already uploaded, so it is safe to re-run. To fetch results elsewhere, run the same command with source and destination swapped.
 
+**Analyse a run on your laptop.** `analysis/plot_run.py` downloads a run's telemetry from S3 (no checkpoints) and writes validation loss, amax and the other candidate signals over time to `plots/<run>/`, plus `signals.csv` with one column per signal. `analysis/plot_updates.py` also downloads the run's full snapshots and plots *update coherence*: how directly each weight matrix moved between them. Choose the run in [analysis/settings.toml](analysis/settings.toml) or on the command line. Laptop setup from scratch (Windows, macOS or Linux): [docs/ANALYSIS.md](docs/ANALYSIS.md).
+
+```bash
+python analysis/plot_run.py --list                 # runs in the bucket
+python analysis/plot_run.py first-base             # or pilot_lr/r007, s3://..., or a local runs/ directory
+python analysis/plot_run.py first-base --steps 1500 2200   # zoom in
+python analysis/plot_updates.py first-base         # downloads its checkpoints (~0.36 GB each)
+```
+
 **8. Stop the instance** once the uploads have finished, so it stops charging. Local disk is lost if you terminate it.
 
-**Optional: measure the cost.** Nothing has been verified on a GPU yet (determinism, step time, £ per run). This takes a few minutes and has to pass before any sweep:
+**Before the first sweep: check determinism and measure the cost.** Bitwise replay has not been verified on a GPU yet, and step time has only been measured once (on an A10G: about 2.9 s per step, so 2.5 h for the base run; see [docs/BUDGET.md](docs/BUDGET.md)). This takes a few minutes and has to pass before any sweep:
 
 ```bash
 python scripts/check_determinism.py --price-per-hour 0.79      # g6.xlarge; use your instance's £/h
@@ -249,10 +268,12 @@ Sweeps need more disk (about 11 GB per run in flight) and should upload to S3 as
 
 ### Try everything on a laptop first
 
+Setup and details for Windows, macOS and Linux: [docs/LOCAL_TRAINING.md](docs/LOCAL_TRAINING.md).
+
 ```bash
 python scripts/make_synthetic_data.py                                       # a tiny fake dataset
-python scripts/train.py --config configs/tiny_cpu.toml --run-id hello       # ~20 s on a CPU
-python scripts/label_runs.py runs/hello --out datasets/hello
+python scripts/train.py --config configs/tiny_cpu.toml --run-id hello       # ~30 s on a CPU
+python analysis/label_runs.py runs/hello --out datasets/hello
 ```
 
 ## Documentation
@@ -261,9 +282,11 @@ python scripts/label_runs.py runs/hello --out datasets/hello
 | --- | --- |
 | [configs/base.toml](configs/base.toml) | Every training setting, explained |
 | [docs/MODEL.md](docs/MODEL.md) | The model explained from scratch, with a diagram showing where every recorded tensor sits |
+| [docs/ANALYSIS.md](docs/ANALYSIS.md) | Laptop setup from scratch (Windows, macOS, Linux; AWS sign-in) and the analysis tools: fetching, plotting and labelling runs, metrics from full snapshots |
+| [docs/LOCAL_TRAINING.md](docs/LOCAL_TRAINING.md) | Tiny training runs and the tests on a laptop |
 | [docs/RUNBOOK.md](docs/RUNBOOK.md) | Setting up a GPU machine, the pilot, sweeps, troubleshooting |
 | [docs/DATASET.md](docs/DATASET.md) | What a run writes, the label definitions, how not to leak the answer into features |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | How the code fits together |
-| [docs/BUDGET.md](docs/BUDGET.md) | Compute and storage estimates against the £300 budget |
+| [docs/BUDGET.md](docs/BUDGET.md) | Compute and storage estimates against the £1000 budget |
 | [docs/DECISIONS.md](docs/DECISIONS.md) | Engineering decisions, and where and why we differ from PLAN.md |
 | [docs/UPSTREAM.md](docs/UPSTREAM.md) | The nanoChat version we started from and what we changed |

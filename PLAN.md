@@ -15,7 +15,7 @@ Build a detector that reads live telemetry from an LLM training run in low preci
 >
 > - FP8 is our own emulation rather than torchao/TE.
 > - The model is depth 8 (50M parameters) rather than depth 10.
-> - The budget is now known (£300).
+> - The budget is now known (about £1000).
 > - Checkpoints are thinned after each run.
 > - $t_\text{fail}$ means the *onset* of a failure.
 
@@ -44,7 +44,8 @@ Build a detector that reads live telemetry from an LLM training run in low preci
 - **Hardware.** FP8 matmuls need Ada (e.g. RTX 4090), Hopper (H100) or Blackwell GPUs.
   **Update (Dec 2026):** because FP8 is emulated (see Format), any recent GPU works, including the A100. FP8 hardware is only needed for the cross-check. Choose the GPU by measured cost per run (`scripts/check_determinism.py`), then keep the same type throughout, since exact replay needs identical hardware and software.
 - ~~**Compute and storage budget**, which sets how many runs we can afford.~~
-  **Update (Dec 2026):** **decided: about £300 of GPU credit in total.** At an estimated 6–15 H100-minutes per run, that is roughly 500–800 runs after the pilot. Storage (mostly checkpoints, ~1.5–2 TB) is the larger practical constraint. See [docs/BUDGET.md](docs/BUDGET.md).
+  **Update (Dec 2026):** **decided: about £1000 of GPU credit in total** (first set at £300; the run counts in this paragraph were estimated for £300). At an estimated 6–15 H100-minutes per run, that is roughly 500–800 runs after the pilot. Storage (mostly checkpoints, ~1.5–2 TB) is the larger practical constraint. See [docs/BUDGET.md](docs/BUDGET.md).
+  **Update (Dec 2026):** the first measured run (base config on an AWS A10G) took 2.5 GPU-hours, about £2. On that GPU £1000 covers about 400–500 runs in total, pilot included (BUDGET.md).
 - **Timeline.**
 
 > **Watch the parameter count.** nanoChat sizes models by depth (width = 64 × depth, 65,536-token vocab, untied embeddings; check this against the commit we pin). At ~50M total parameters, roughly **80% of the parameters are in the embedding and unembedding matrices**, which normally stay out of FP8. Only about 5–10M parameters would actually run in FP8.
@@ -68,7 +69,7 @@ Build a detector that reads live telemetry from an LLM training run in low preci
 >
 > At this size, FP8 will probably be no faster than bf16. That is fine, because we care about the numerics, not speed.
 >
-> **Update (Dec 2026):** **we use 8k vocab at depth 8 (50.3M parameters), not depth 10.** The tables above leave out nanoChat's *value embeddings*: one vocab × width table on every other layer. They add 16.8M parameters at depth 8 and about 26M at depth 10, which puts depth 10 at about 86M. Depth 8 meets the ~50M target. All 25.2M block parameters run in FP8, about 86% of matmul FLOPs; value embeddings are lookups, not matmuls. It is also the cheaper option for a £300 budget. Depth 10 stays available as the held-out larger size (`model.depth=10`). The head width is 128, as recalled.
+> **Update (Dec 2026):** **we use 8k vocab at depth 8 (50.3M parameters), not depth 10.** The tables above leave out nanoChat's *value embeddings*: one vocab × width table on every other layer. They add 16.8M parameters at depth 8 and about 26M at depth 10, which puts depth 10 at about 86M. Depth 8 meets the ~50M target. All 25.2M block parameters run in FP8, about 86% of matmul FLOPs; value embeddings are lookups, not matmuls. It is also the cheaper option. Depth 10 stays available as the held-out larger size (`model.depth=10`). The head width is 128, as recalled.
 
 ---
 
@@ -179,6 +180,7 @@ The fix is to **make training deterministic and store checkpoints instead of eve
    - Update-to-weight ratio, global gradient norm, loss
 
 To add a new feature later, write a feature function, replay the windows needed (usually the few hundred steps before each failure, plus a sample of healthy windows), and append the results to the statistics table.
+**Update (Dec 2026):** the first such feature is *update coherence* (`analysis/snapshots.py`, plotted by `analysis/plot_updates.py`): how far each weight matrix moved between two snapshots, divided by the summed per-step update sizes from the telemetry. It needs no replay for the checkpoints every run keeps, and is meant to show oscillation (too high a learning rate) and runaway drift. Details in [docs/ANALYSIS.md](docs/ANALYSIS.md) and DECISIONS.md D15.
 
 **Determinism has to be tested, not assumed.** Set `torch.use_deterministic_algorithms(True)` and `CUBLAS_WORKSPACE_CONFIG`, use a fixed data order, and pin the hardware and library versions. Some FP8 and compiled kernels may still be nondeterministic. In the pilot, replay a run from a checkpoint and **check it matches the original bit for bit** at the next checkpoint. Failures are chaotic, so "close" is not good enough. If exact replay turns out to be impossible, increase checkpoint frequency inside the pre-failure window instead.
 

@@ -1,27 +1,33 @@
 # Architecture
 
-This document covers how `instab/` produces a labelled dataset of FP8 training runs. The output itself is described in [DATASET.md](DATASET.md).
+This document covers how the code produces a labelled dataset of FP8 training runs. The output itself is described in [DATASET.md](DATASET.md).
+
+The code has two halves that meet only at the run directory. **Training** (`instab/`, with the CLIs in `scripts/` and the settings in `configs/`) writes it; **analysis** (`analysis/`) only reads it, so work on the analysis never needs changes to training.
 
 ```text
-configs/*.toml ──► config.py ──► trainer.py ─┬─► stats/*.parquet      (telemetry.py)
-                                 │           ├─► checkpoints/*.pt     (checkpoint.py)
-   data.py ──── batch(step) ─────┤           ├─► dense/*.pt           (ring buffer, on failure)
+TRAINING  instab/ + scripts/ + configs/                               the run directory
+configs/*.toml ──► config.py ──► trainer.py ─┬─► stats/*.parquet       (telemetry.py)
+                                 │           ├─► checkpoints/*.pt      (checkpoint.py)
+   data.py ──── batch(step) ─────┤           ├─► dense/*.pt            (ring buffer, on failure)
    model.py + fp8.py + optim.py ─┘           └─► status.json, events.jsonl, train.log
-                                                       │
-                     replay.py ◄── any checkpoint ─────┤
-                     labels.py ──► labels.json ────────┘
-                     dataset.py ─► runs / events / mechanisms .parquet
+   replay.py ◄── any checkpoint ─────────────────► dense/replay/*.pt     (any window, on request)
    sweep.py: spec.toml ─► many run configs ─► restart-safe GPU queue ─► scripts/train.py
+
+ANALYSIS  analysis/                                                    reads the run directory
+   labels.py ──► labels.json            dataset.py ──► runs / events / mechanisms .parquet
+   plot_run.py ──► telemetry plots      snapshots.py + plot_updates.py ──► update coherence
 ```
 
 ## Design principles
 
 1. **A run is a pure function of its config.** The model init, every batch and every data shock are keyed on `(seed, step, micro_step)`. Together with deterministic kernels, this lets us replay any stretch of a run from a checkpoint bitwise-exactly. We can then go back and collect dense data (full tensors, extra hooks) around a failure we only noticed afterwards. `trajectory_hash(cfg)` names the config keys that affect numerics; a checkpoint refuses to load into a trainer whose hash differs.
-2. **Record raw facts online, label offline.** The trainer only decides *when to stop* a run (`FailureMonitor`). Spike, divergence and NaN labels, `t_fail` and mechanism scores are all computed afterwards by `labels.py` from the Parquet files. Labelling rules can therefore change without re-running anything.
+2. **Record raw facts online, label offline.** The trainer only decides *when to stop* a run (`FailureMonitor`). Spike, divergence and NaN labels, `t_fail` and mechanism scores are all computed afterwards by `analysis/labels.py` from the Parquet files. Labelling rules can therefore change without re-running anything.
 3. **Never give the classifier the answer.** The failure family and severity are stored in `config.json` under `experiment` and copied into `runs.parquet`. They are excluded from `trajectory_hash`, and they must never be used as features (see [DATASET.md](DATASET.md#leakage-rules)).
-4. **One host sync per step.** All telemetry is reduced on device into a single `[n_tensors, 12]` tensor and copied once. Telemetry overhead is mostly the extra elementwise passes, not synchronisation.
+4. **One host sync per step.** All telemetry is reduced on device into an `[n_tensors, 12]` tensor and copied to the host in one transfer, together with the step's scalars. Telemetry overhead is mostly the extra elementwise passes, not synchronisation.
 
 ## Modules
+
+Training, in `instab/`:
 
 | Module | Role |
 | --- | --- |
@@ -36,10 +42,18 @@ configs/*.toml ──► config.py ──► trainer.py ─┬─► stats/*.par
 | `checkpoint.py` | Save/load, retention, fingerprints (per-tensor digests for replay checks), the dense ring buffer. |
 | `trainer.py` | Training loop, LR/momentum/WD schedules, online stop conditions, resume, hooks. |
 | `replay.py` | Re-run `[start, end)` from the nearest checkpoint, verify against the record, attach hooks. |
-| `labels.py` | Offline labels per run (`labels.json`) and per-step prediction targets. |
-| `dataset.py` | Label many runs and assemble the run-level tables. |
 | `sweep.py` | Expand a sweep spec into configs, run them as a restart-safe subprocess queue. |
 | `common.py` | Paths, logging, determinism switches, environment capture, atomic writes. |
+
+Analysis, in `analysis/` (details in [ANALYSIS.md](ANALYSIS.md#11-writing-your-own-analysis)):
+
+| Module | Role |
+| --- | --- |
+| `labels.py` | Offline labels per run (`labels.json`) and per-step prediction targets. |
+| `dataset.py` | Label many runs and assemble the run-level tables. |
+| `snapshots.py` | Find and load full snapshots (checkpoints, dense dumps) on one step convention; update coherence. |
+| `common.py` | Settings (`settings.toml`), fetching runs from S3, figure helpers. |
+| `label_runs.py`, `plot_run.py`, `plot_updates.py` | The command-line tools. |
 
 ## FP8
 
@@ -94,7 +108,7 @@ A run stops when:
 - the EMA loss exceeds `loss_ceiling` (default ln V + 2, i.e. worse than uniform guessing);
 - the EMA loss stays `divergence_delta` nats above its running minimum for `divergence_patience` steps.
 
-`post_failure_steps` keeps training for a while after a stop condition, to record what happens next. These conditions only exist to save GPU time. The *labels* come from `labels.py`, which uses its own, more careful rules.
+`post_failure_steps` keeps training for a while after a stop condition, to record what happens next. These conditions only exist to save GPU time. The *labels* come from `analysis/labels.py`, which uses its own, more careful rules.
 
 ## Sweeps
 
@@ -104,4 +118,5 @@ A sweep spec (`configs/sweeps/*.toml`) has a `name`, `seeds`, shared `[overrides
 
 - **New statistic.** Add a column to `STAT_COLS` and compute it in `act_stats`/`foreach_stats`/`_quantize_impl`. Old Parquet files simply lack the column, and `load_tensor_stats` handles that.
 - **New failure knob.** Add a config field with a default that preserves current behaviour. Make sure it affects `trajectory_hash` (it does unless listed in `NON_TRAJECTORY_KEYS`), and add a replay test variant in `tests/test_train_replay.py`.
-- **New label.** Change `labels.py` and re-run `scripts/label_runs.py`; no retraining is needed.
+- **New label.** Change `analysis/labels.py` and re-run `analysis/label_runs.py`; no retraining is needed.
+- **New snapshot metric.** Follow `update_coherence` in `analysis/snapshots.py`; snapshots already exist for every run, and `scripts/replay.py --dump-dense` makes more.

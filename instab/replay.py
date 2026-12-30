@@ -27,11 +27,15 @@ import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import numpy as np
+import pandas as pd
 import torch
 
-from instab.checkpoint import (diff_fingerprints, fingerprint, list_checkpoints, load_checkpoint, nearest_checkpoint)
+from instab.checkpoint import (dense_tensors, diff_fingerprints, fingerprint, list_checkpoints, load_checkpoint,
+                               nearest_checkpoint)
+from instab.common import atomic_torch_save
 from instab.config import config_from_json
-from instab.telemetry import load_scalars, load_tensor_stats
+from instab.telemetry import STAT_COLS, load_scalars, load_tensor_stats
 from instab.trainer import StepOutput, Trainer
 
 VERIFY_SCALARS = ("loss", "loss_max_micro", "grad_norm", "update_norm", "param_norm", "logits_absmax", "z_mean")
@@ -119,9 +123,6 @@ def replay(run_dir: str | Path, start: int, end: int, hooks=(), verify: bool = T
 
 def _compare_tensor_stats(tr: Trainer, out: StepOutput, logged) -> tuple[int, int]:
     """(rows compared, rows with any differing stat) between replayed and logged tensor stats of one step."""
-    import numpy as np
-    import pandas as pd
-    from instab.telemetry import STAT_COLS
     cols = list(STAT_COLS)
     idx, vals = out.tensor_stats
     rows = tr.tel.rows
@@ -144,23 +145,18 @@ def compare_state(live: dict, stored: dict) -> list[str]:
 
 
 @torch.no_grad()
-def dense_dump_hook(out_dir: str | Path, grads: bool = True, optimizer: bool = True):
-    """Hook that saves params (+grads, +optimizer state) after every optimizer step to out_dir/dense_XXXXXX.pt.
-    Same layout as the ring-buffer dump written by a failing run."""
+def dense_dump_hook(out_dir: str | Path, grads: bool = True, optimizer: bool = True, start: int = 0):
+    """Hook that saves params (+grads, +optimizer state) after every optimizer step from `start` on to
+    out_dir/dense_XXXXXX.pt. Same layout as the ring-buffer dump written by a failing run. Pass replay's
+    `start`: replay begins at the nearest checkpoint, which can be up to checkpoint.keep_every steps earlier."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     def hook(tr: Trainer, phase: str, step=None, **kw):
-        if phase != "after_optimizer":
+        if phase != "after_optimizer" or step < start:
             return
-        t = {}
-        for n, p in tr.model.named_parameters():
-            t[f"param/{n}"] = p.detach().cpu().clone()
-            if grads and p.grad is not None:
-                t[f"grad/{n}"] = p.grad.detach().cpu().clone()
-        if optimizer:
-            for n, kind, x in tr.opt.state_tensors(tr.param_names):
-                t[f"{kind}/{n}"] = x.detach().cpu().clone()
-        torch.save({"step": step, "tensors": t}, out_dir / f"dense_{step:06d}.pt")
+        t = dense_tensors(tr.model, tr.opt if optimizer else None, tr.param_names, grads)
+        atomic_torch_save({"step": step, "tensors": {k: v.cpu().clone() for k, v in t.items()}},
+                          out_dir / f"dense_{step:06d}.pt")
 
     return hook

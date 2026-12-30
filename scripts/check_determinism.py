@@ -27,7 +27,7 @@ import time  # noqa: E402
 import numpy as np  # noqa: E402
 
 from instab.checkpoint import list_checkpoints, load_checkpoint  # noqa: E402
-from instab.common import runs_root, setup_logging  # noqa: E402
+from instab.common import REPO_ROOT, runs_root, setup_logging  # noqa: E402
 from instab.config import load_config  # noqa: E402
 from instab.replay import compare_state, replay  # noqa: E402
 from instab.telemetry import load_scalars  # noqa: E402
@@ -36,7 +36,7 @@ from instab.trainer import Trainer  # noqa: E402
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--config", default="configs/base.toml")
+    ap.add_argument("--config", default=str(REPO_ROOT / "configs" / "base.toml"))
     ap.add_argument("--steps", type=int, default=300)
     ap.add_argument("--ckpt-every", type=int, default=100)
     ap.add_argument("--price-per-hour", type=float, default=0.0, help="GPU price, for the cost projection")

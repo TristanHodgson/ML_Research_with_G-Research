@@ -32,11 +32,11 @@ import argparse  # noqa: E402
 import sys  # noqa: E402
 from pathlib import Path  # noqa: E402
 
-from instab.common import setup_logging  # noqa: E402
+from instab.common import REPO_ROOT, setup_logging  # noqa: E402
 from instab.config import ALLOWED, config_from_json, flatten, load_config, to_dict, validate  # noqa: E402
 from instab.trainer import Trainer, new_run_dir  # noqa: E402
 
-DEFAULT_CONFIG = Path(__file__).resolve().parent.parent / "configs" / "base.toml"
+DEFAULT_CONFIG = REPO_ROOT / "configs" / "base.toml"
 
 
 def main():

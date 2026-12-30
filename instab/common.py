@@ -10,13 +10,12 @@ import socket
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import torch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-
-logger = logging.getLogger("instab")
 
 
 def setup_logging(level=logging.INFO, logfile: str | Path | None = None) -> None:
@@ -157,11 +156,18 @@ def environment_info(device: str) -> dict:
 # ----------------------------------------------------------------------------
 # Atomic writes (a preempted machine must never leave a half-written file that looks valid)
 
-def atomic_write_text(path: str | Path, text: str) -> None:
+@contextmanager
+def atomic_path(path: str | Path):
+    """Yields a temporary path next to `path`; renames it to `path` once the block has written it."""
     path = Path(path)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text)
+    yield tmp
     os.replace(tmp, path)
+
+
+def atomic_write_text(path: str | Path, text: str) -> None:
+    with atomic_path(path) as tmp:
+        tmp.write_text(text)
 
 
 def atomic_write_json(path: str | Path, obj) -> None:
@@ -169,7 +175,5 @@ def atomic_write_json(path: str | Path, obj) -> None:
 
 
 def atomic_torch_save(obj, path: str | Path) -> None:
-    path = Path(path)
-    tmp = path.with_name(path.name + ".tmp")
-    torch.save(obj, tmp)
-    os.replace(tmp, path)
+    with atomic_path(path) as tmp:
+        torch.save(obj, tmp)

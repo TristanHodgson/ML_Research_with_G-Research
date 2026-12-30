@@ -24,6 +24,7 @@ def test_micro_step_reduction():
         tel.end_micro()
     tel.record("w", "weight", {"rms": torch.tensor(5.0)})
     idx, vals = tel.end_step()
+    vals = vals.numpy()                      # end_step leaves the values on the device; the trainer copies them
     assert list(idx) == [0, 1]
     assert vals[0, COL["absmax"]] == 2.0      # max over micro-steps
     assert vals[0, COL["rms"]] == 2.0         # mean
@@ -50,7 +51,8 @@ def test_writer_and_truncate(tmp_path):
     for step in range(25):
         tel.begin_step(step)
         tel.record("x", "resid", {"rms": torch.tensor(float(step))})
-        w.add(step, tel.end_step(), {"loss": float(step)})
+        idx, vals = tel.end_step()
+        w.add(step, (idx, vals.numpy()), {"loss": float(step)})
         if step % 10 == 9:
             w.flush()
     w.flush()
