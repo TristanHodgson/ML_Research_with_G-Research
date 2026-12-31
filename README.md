@@ -180,10 +180,18 @@ git clone https://github.com/TristanHodgson/ML_Research_with_G-Research.git inst
 
 Within a minute, it checks the machine (GPU and driver, Python, disk, S3 access) and stops with a message if something is wrong. Then it carries on in the background, and **you can log out**. The machine then:
 
-1. installs the environment (`setup.sh gpu`) and downloads the prepared data from S3;
+1. installs the environment (`setup.sh gpu`) and downloads the prepared data from `s3://<bucket>/data/` (about 2 GB). The data is never rebuilt, unless a dataset is missing from S3: then the first machine that needs it prepares and uploads it (15–30+ min), and the other machines wait for it;
 2. checks determinism (`check_determinism.py`), once per GPU type and code commit (later machines reuse the result; if it fails, every machine stops);
 3. trains the next 5 runs no other machine has, one after another, uploading each one as it ends to `s3://<bucket>/runs/<sweep>/<run_id>/` (telemetry, checkpoints and dense dumps; telemetry also every 15 minutes while it trains);
 4. uploads its log and shuts itself down, after errors too.
+
+If the machine already has a clone (you are re-running it), update it and start from the folder above it, so the command is the same:
+
+```bash
+cd ~/instab && git pull && cd ~ && instab/scripts/aws_batch.sh configs/batches/pilot.toml
+```
+
+**Connected through Session Manager (`ssm-user`)?** The batch runs in its own session, so it should survive disconnecting, but this has not been checked with SSM yet. The first time, disconnect, reconnect after a minute, and check that `tail ~/instab-batch.log` is still moving.
 
 **Start as many machines as you like with the same command.** Each claims its runs in S3, so no run is trained twice. A machine that dies (a reclaimed spot instance, for example) gives its run back after an hour, and the next machine retrains it from step 0, with the same result.
 
