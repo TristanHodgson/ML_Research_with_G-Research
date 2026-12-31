@@ -39,7 +39,6 @@ from __future__ import annotations
 
 import dataclasses
 import fnmatch
-import hashlib
 import json
 import math
 import os
@@ -68,7 +67,7 @@ ENDED = {"completed", "stopped", "paused"}   # a run in one of these states is n
 
 @dataclass
 class BatchSpec:
-    """Every setting of a batch file. configs/batches/pilot.toml explains each one."""
+    """Every setting of a batch file. configs/batches/dataset.toml explains each one."""
     name: str = ""                     # "" = the file name without .toml
     sweeps: list[str] = field(default_factory=list)
     only: str = ""
@@ -493,6 +492,7 @@ def candidates_for(spec: BatchSpec, write: bool = False) -> list[Candidate]:
             d = Path(runs[0].runs_dir)
             entries = [{"run_id": r.run_id, "config": None, "seed": r.seed, "_cfg": r} for r in runs]
         if spec.order == "by_seed":
+            import hashlib  # here, not at the top: some system Pythons log errors importing it (no blake2)
             # Waves: every seed-0 run of the sweep before any seed-1 run, and so on. Inside a wave the order
             # is a fixed shuffle, so neither the family nor the GPU type a run lands on follows the file order.
             entries = sorted(entries, key=lambda e: (e["seed"], hashlib.sha256(e["run_id"].encode()).hexdigest()))
@@ -787,9 +787,21 @@ class BatchRunner:
         if self.spec.budget_gbp and any(self.est_hours(c) <= self.hours_left() for c in left):
             return (f"budget: the batch's machines have cost about £{spent:.0f} of budget_gbp = "
                     f"£{self.spec.budget_gbp:g}; {len(left)} runs left untrained")
+        if not self.deadline:
+            return "no runs left to claim"
         return (f"deadline: none of the {len(left)} runs left fits in the {self.hours_left():.1f} h before "
                 f"deadline_hours = {self.spec.deadline_hours:g} (shortest needs about "
                 f"{min(self.est_hours(c) for c in left):.1f} h at {self.step_s():.2f} s/step)")
+
+    def _spent(self) -> float:
+        """The batch's cost so far, for budget_gbp. A store error keeps the last value rather than stopping."""
+        if not self.spec.budget_gbp:
+            return 0.0
+        try:
+            self._last_spent = batch_spend(self.spec, self.store)[0]
+        except StoreError as e:
+            log(f"warning: could not read the batch's spend, using the last value: {e}")
+        return getattr(self, "_last_spent", 0.0)
 
     # --------------------------------------------------------------- bookkeeping
     def _mkey(self, name: str) -> str:
@@ -1018,7 +1030,7 @@ class BatchRunner:
                     reason = f"max_hours = {spec.max_hours} reached"
                 free = [s for s in slots if s not in running]
                 while free and not reason and not (limit and started >= limit):
-                    spent = batch_spend(spec, self.store)[0] if spec.budget_gbp else 0.0
+                    spent = self._spent()
                     got = claim_next(self.store, self.cands, self.record, self.timeout_s, skip=done_here,
                                      fits=self._fits(spent))
                     if got is None:

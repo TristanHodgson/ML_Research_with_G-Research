@@ -112,7 +112,7 @@ There are 475 rows per step at depth 8 (see [ARCHITECTURE.md](ARCHITECTURE.md#te
 
 | File | Rows | Content |
 | --- | --- | --- |
-| `runs.parquet` | one per run | all label fields above, flattened (`nan_first_tensor`, `nan_phase`, `first_anomaly`, ...), plus `cfg.*` (every config key, flattened), `sweep`, `run_dir` |
+| `runs.parquet` | one per run | all label fields above, flattened (`nan_first_tensor`, `nan_phase`, `first_anomaly`, ...), plus `cfg.*` (every config key, flattened), `sweep`, `run_dir`, `gpu` (the GPU type that trained it, from `env.json`) |
 | `events.parquet` | one per event | `run_id` + Event fields |
 | `mechanisms.parquet` | one per (run, mechanism) | `run_id`, `mechanism`, `score`, `where` |
 | `label_config.json` | – | the `LabelConfig` used, so label sets are reproducible |
@@ -122,7 +122,7 @@ There are 475 rows per step at depth 8 (see [ARCHITECTURE.md](ARCHITECTURE.md#te
 The aim is to predict failure from **telemetry**, not from knowing which knob we turned. When building features:
 
 1. Use only `stats/scalars_*` and `stats/tensors_*` up to and including step t. Never use anything after t, smoothed values centred on t, or `val_loss` from a future eval.
-2. **Never** use `family`, `severity`, `sweep`, run IDs or `cfg.*` columns as features. `cfg.*` contains the severity knobs directly (e.g. `cfg.optim.lr_scale`). They are in `runs.parquet` for splitting and analysis only.
+2. **Never** use `family`, `severity`, `sweep`, `gpu`, run IDs or `cfg.*` columns as features. (`gpu` says which GPU type trained the run, L4 or A10G, so you can check that results do not depend on it and replay the run on the same type.) `cfg.*` contains the severity knobs directly (e.g. `cfg.optim.lr_scale`). They are in `runs.parquet` for splitting and analysis only.
 3. Schedule scalars (`lr_mult`, `lr_matrix`, `muon_momentum`, `wd_mult`) are legitimate online signals: a real trainer knows its own learning rate. But `lr_matrix` encodes `lr_scale`, so check that the classifier is not simply learning "high LR ⇒ fail". Report results with and without these features.
 4. Split train/test **by run**, never by step, and preferably by (family, severity) group as well: hold out whole groups to test transfer. Seeds of the same config are near-duplicates.
 5. `crashed` runs are infrastructure failures. Exclude them; don't label them as healthy.

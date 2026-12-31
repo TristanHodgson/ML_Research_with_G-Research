@@ -89,12 +89,12 @@ python scripts/train.py --resume $INSTAB_RUNS_DIR/try1                    # cont
 
 ## 5b. Batches: sweeps on many AWS machines, one command each
 
-`sweep.py run` keeps one machine busy while you look after it. A **batch** is how to run sweeps on many rented machines without staying logged in. The batch file (`configs/batches/*.toml`, every setting explained in `pilot.toml`) names the sweep specs and how many runs each machine trains. Usage is in the README, [section 6](../README.md#6-generate-the-dataset-on-aws-one-command-per-machine). In short:
+`sweep.py run` keeps one machine busy while you look after it. A **batch** is how to run sweeps on many rented machines without staying logged in. The batch file (`configs/batches/*.toml`, every setting explained in `dataset.toml`) names the sweep specs and how many runs each machine trains. `dataset.toml` is the whole Phase 1 dataset. Usage is in the README, [section 6](../README.md#6-generate-the-dataset-on-aws-one-command-per-machine). In short:
 
 ```bash
-python scripts/batch.py plan   configs/batches/pilot.toml --profile research-edge    # laptop: cost, and what is done
-instab/scripts/aws_batch.sh    configs/batches/pilot.toml                            # each machine, then log out
-python scripts/batch.py status configs/batches/pilot.toml --profile research-edge    # progress
+python scripts/batch.py plan   configs/batches/dataset.toml --profile research-edge    # laptop: cost, and what is done
+instab/scripts/aws_batch.sh    configs/batches/dataset.toml                            # each machine, then log out
+python scripts/batch.py status configs/batches/dataset.toml --profile research-edge    # progress and £ spent
 ```
 
 **How machines share the work.** Each machine claims one run at a time by creating `<upload_to>/<sweep>/_claims/<run_id>/attempt-<k>.json` with a conditional write (S3 `If-None-Match: *`). Only one machine can create a given file, so two machines never get the same run. The machine rewrites its claim every 5 minutes. A claim not rewritten for `claim_timeout_minutes` (60) belongs to a dead machine, and the next machine claims `attempt-<k+1>` and retrains the run from step 0. When a run ends, its directory is synced to `<upload_to>/<sweep>/<run_id>/` (with `--delete`, so files left by a dead attempt go), then `result-<state>.json` marks it done. The local checkpoints are deleted after a successful upload, to free the disk.
@@ -102,7 +102,7 @@ python scripts/batch.py status configs/batches/pilot.toml --profile research-edg
 **Where to look.** Each machine writes `<upload_to>/_batches/<batch>/<machine>/summary.json` (state, runs, current step) and `batch.log` (the whole console output: setup, data, determinism check, every run). `batch.py status` reads them. Each run's own `train.log` and `stdout.log` are in its run directory.
 
 ```bash
-aws s3 cp s3://$BUCKET/runs/_batches/pilot/<machine>/batch.log - --profile research-edge | tail -50
+aws s3 cp s3://$BUCKET/runs/_batches/dataset/<machine>/batch.log - --profile research-edge | tail -50
 ```
 
 | Symptom (in `status` or `batch.log`) | What to do |
@@ -114,11 +114,16 @@ aws s3 cp s3://$BUCKET/runs/_batches/pilot/<machine>/batch.log - --profile resea
 | A machine waits for a dataset "another machine is preparing" | Normal for the first ~30 min on a new dataset. If no machine is preparing it (the one that was died), delete `<data_from>/<dataset>/_preparing.json`. |
 | The command stops at a check | It says why (no GPU, old driver, no Python ≥ 3.11, < 30 GB free, no S3 access). Nothing has started, and the machine stays on. |
 | `this AWS CLI is too old for conditional writes` | Handled automatically: the command installs a current AWS CLI into `.venv` and retries. |
+| A machine `finished` with `deadline: none of the N runs left fits` | Normal near the end of a machine's 24 h: it had less time left than the next run needs, so it shut down early instead of starting a run it would lose. Start a fresh machine. |
+| `deadline_hours = 23 reached: stopped and gave back N unfinished runs` | A run was slower than estimated. It was released and the next machine retrains it from step 0; only that machine's hours on it are lost. If it keeps happening, lower `deadline_hours` or look at the step times in the machines' `summary.json` (`base_step_s`, `observed_step_s`). |
+| `budget: the batch's machines have cost about £X` | `budget_gbp` was reached. Raise it in the batch file (or `budget_gbp=...` on the command) if you mean to spend more. |
+| The command stops with `only X h are left before deadline_hours` | The machine has been up too long (deadline_hours counts from boot). Use a freshly launched machine. |
 
 Notes:
 
 - **Same code on every machine.** Each machine clones `main` when you start it, and every run records its commit (`env.json`; `status` shows each machine's). Don't push changes that affect numerics while a batch is running.
-- **One GPU type per dataset.** Determinism is checked per GPU type, but replay only holds on the type a run was trained on.
+- **Several GPU types are fine, but replay a run on its own type.** We take whichever of L4 (g6.xlarge, g6.2xlarge) and A10G (g5.xlarge) AWS has free. Determinism is checked per GPU type, and bitwise replay only holds on the type a run was trained on: `env.json` and the `gpu` column of `runs.parquet` say which ([DECISIONS D18](DECISIONS.md)).
+- **24 h per machine.** Our machines are cut off 24 h after launch. `deadline_hours = 23` makes each machine start only runs it can finish and upload in time, so the cut-off never costs a run.
 - **Spot instances** work, because a dead machine's run is retrained elsewhere; an interruption costs the hours that run had already trained.
 
 ## 6. Labels and the dataset

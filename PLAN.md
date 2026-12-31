@@ -18,6 +18,8 @@ Build a detector that reads live telemetry from an LLM training run in low preci
 > - The budget is now known (about £1000).
 > - Checkpoints are thinned after each run.
 > - $t_\text{fail}$ means the *onset* of a failure.
+> - The pilot is not a separate stage: it is the first wave (seed 0) of one prioritised dataset batch.
+> - Machines are whichever of L4 and A10G AWS has free; each run is replayed on its own GPU type.
 
 ---
 
@@ -43,6 +45,7 @@ Build a detector that reads live telemetry from an LLM training run in low preci
 
 - **Hardware.** FP8 matmuls need Ada (e.g. RTX 4090), Hopper (H100) or Blackwell GPUs.
   **Update (Dec 2026):** because FP8 is emulated (see Format), any recent GPU works, including the A100. FP8 hardware is only needed for the cross-check. Choose the GPU by measured cost per run (`scripts/check_determinism.py`), then keep the same type throughout, since exact replay needs identical hardware and software.
+  **Update (Dec 2026):** we cannot keep one type: AWS capacity is tight, so the dataset is trained on whichever of g6.xlarge / g6.2xlarge (L4) and g5.xlarge (A10G) is free, and each machine is cut off after 24 h. *Why this is acceptable:* exact replay only needs the run's *own* GPU type, which `env.json` records; determinism is checked per GPU type. The run order is shuffled so GPU type does not line up with family, and `runs.parquet` has a `gpu` column to check for a confound. Machines only start runs they can finish and upload before the cut-off (DECISIONS.md D18).
 - ~~**Compute and storage budget**, which sets how many runs we can afford.~~
   **Update (Dec 2026):** **decided: about £1000 of GPU credit in total** (first set at £300; the run counts in this paragraph were estimated for £300). At an estimated 6–15 H100-minutes per run, that is roughly 500–800 runs after the pilot. Storage (mostly checkpoints, ~1.5–2 TB) is the larger practical constraint. See [docs/BUDGET.md](docs/BUDGET.md).
   **Update (Dec 2026):** the first measured run (base config on an AWS A10G) took 2.5 GPU-hours, about £2. On that GPU £1000 covers about 400–500 runs in total, pilot included (BUDGET.md).
@@ -85,6 +88,8 @@ If every failure is immediate, there is nothing to predict. This pilot is the ma
 In practice, the pilot **calibrates each failure family** (Phase 1) by sweeping its severity setting in FP8. For each family we are looking for the **band of settings where runs fail after a healthy stretch**, without failing at once or never failing. Start with the learning rate, then the FP8 scaling recipe. Drop any family that has no usable band.
 
 The pilot should also **check that replay is deterministic** (see "What to log").
+
+**Update (Dec 2026):** the pilot is **not a separate stage**. It is the first wave of the dataset batch (`configs/batches/dataset.toml`): one seed of every grid point of every family (about 100 runs), trained before any second seed. *Why:* machines are scarce and short-lived (24 h, whatever type is free), so a stop-and-re-plan stage would idle them. Overshooting a band is cheap (an immediately failing run is stopped within a few hundred steps) and undershooting gives a healthy run, which we need anyway, so the grids are deliberately wide. After wave 0, the bands can still be read off and the later waves' grids narrowed without stopping the batch. The determinism check runs automatically on the first machine of each GPU type.
 
 **Suggested reading** (check the details before citing):
 
@@ -130,6 +135,8 @@ We produce failures from several **families**, each driven by a different mechan
 - **Recording.** Save each run's family and severity in the config table, for analysis and held-out splits. **Never give either to the classifier as an input.**
 
 Choose a model size where one run takes **minutes** on one GPU, so that we can afford hundreds of runs. Hold back one larger size for testing transfer.
+
+**Update (Dec 2026): the dataset as planned** (`configs/sweeps/dataset.toml`, 289 runs of the 50M model, seeds 0–2 in waves; DECISIONS.md D18). Runs per family: A 62 (8 of them bf16 controls), B 78, C 39, D 21 (9 of them 9000-step late-onset runs), E 39, F 12, G 12, combined pairs (B+C, B+D, B+E, C+E, C+F, D+E) 18, and 8 healthy controls of the base config. Most groups step `lr_scale` as an amplifier, so a mechanism fails at different times; the mild end of every grid supplies the healthy third. A further 14 runs of the depth-10 model (`configs/sweeps/transfer_d10.toml`) are the held-out size, trained last. At most about £810 if every run trained to the end (A10G prices); failing runs stop early, and the batch stops claiming runs at £800 (`budget_gbp`), so the remaining £200 or so covers replays, twins and the `scaled_mm` cross-check.
 
 ### Labels
 

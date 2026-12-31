@@ -4,15 +4,15 @@ Batches: train a sweep's runs on rented machines, a few per machine, with result
 A batch file (configs/batches/*.toml) says which runs (sweep specs), how many per machine and where the
 results go. On a fresh AWS GPU machine, one command does everything and then shuts the machine down:
 
-    scripts/aws_batch.sh configs/batches/pilot.toml          # see the README, "Generate the dataset on AWS"
+    scripts/aws_batch.sh configs/batches/dataset.toml          # see the README, "Generate the dataset on AWS"
 
 From a laptop (with the venv and AWS access, e.g. --profile research-edge):
 
-    python scripts/batch.py plan    configs/batches/pilot.toml             # runs, hours, £, what is done already
-    python scripts/batch.py plan    configs/batches/pilot.toml runs_per_machine=3   # any setting, on the fly
-    python scripts/batch.py status  configs/batches/pilot.toml             # progress of every sweep and machine
-    python scripts/batch.py release configs/batches/pilot.toml --crashed   # let crashed runs be trained again
-    python scripts/batch.py release configs/batches/pilot.toml pilot_lr/A-8-s0   # retrain one run
+    python scripts/batch.py plan    configs/batches/dataset.toml             # runs, hours, £, what is done already
+    python scripts/batch.py plan    configs/batches/dataset.toml runs_per_machine=3   # any setting, on the fly
+    python scripts/batch.py status  configs/batches/dataset.toml             # progress of every sweep and machine
+    python scripts/batch.py release configs/batches/dataset.toml --crashed   # let crashed runs be trained again
+    python scripts/batch.py release configs/batches/dataset.toml dataset/A-8-s0   # retrain one run
 
 Used by scripts/aws_batch.sh on the machine:
 
@@ -33,7 +33,7 @@ from instab.batch import (AwsCliMissing, BatchRunner, BatchStop, StoreError, loa
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=["plan", "status", "release", "run", "preflight", "publish-log"])
-    ap.add_argument("batch", help="batch file, e.g. configs/batches/pilot.toml")
+    ap.add_argument("batch", help="batch file, e.g. configs/batches/dataset.toml")
     ap.add_argument("args", nargs="*", metavar="key=value | RUN",
                     help="change a batch setting (plan, status, run); runs to release (release)")
     ap.add_argument("--profile", help="AWS CLI profile (laptops; on EC2 the machine's IAM role is used)")

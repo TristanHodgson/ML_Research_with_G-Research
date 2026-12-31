@@ -166,58 +166,66 @@ Before the first sweep on a new GPU, run `python scripts/check_determinism.py --
 
 ### 6. Generate the dataset on AWS: one command per machine
 
-A **batch file** says which runs to train (sweep specs), how many runs each machine trains and where the results go. [configs/batches/pilot.toml](configs/batches/pilot.toml) is the whole pilot (72 runs, 5 per machine) and explains every setting. First, on your laptop, see what it will do and what it will cost:
+A **batch file** says which runs to train (sweep specs), how many runs each machine trains and where the results go. [configs/batches/dataset.toml](configs/batches/dataset.toml) is **the whole Phase 1 dataset** and explains every setting: about 290 runs of the 50M model across every failure family ([configs/sweeps/dataset.toml](configs/sweeps/dataset.toml)), then 14 runs of the larger depth-10 model for the transfer question ([configs/sweeps/transfer_d10.toml](configs/sweeps/transfer_d10.toml)). Runs are trained in **waves**: one seed of every setting first (in effect the pilot), then the second seed, then the third. Wherever the batch stops, what is done is a balanced sample. First, on your laptop, see what it will do and what it will cost:
 
 ```bash
-python scripts/batch.py plan configs/batches/pilot.toml --profile research-edge   # runs, GPU-hours, £, machines, what is done
+python scripts/batch.py plan configs/batches/dataset.toml --profile research-edge   # runs, GPU-hours, £, machines, what is done
 ```
 
-Then create an AWS GPU machine ([what it needs](#what-the-machine-needs)), log in, and run **one command**:
+Then, **on every GPU machine you can get**, log in and run **one command**. Any of g6.xlarge, g6.2xlarge (L4) or g5.xlarge (A10G) will do, in any mix ([what the machine needs](#what-the-machine-needs)):
 
 ```bash
-git clone https://github.com/TristanHodgson/ML_Research_with_G-Research.git instab && instab/scripts/aws_batch.sh configs/batches/pilot.toml
+git clone https://github.com/TristanHodgson/ML_Research_with_G-Research.git instab && instab/scripts/aws_batch.sh configs/batches/dataset.toml
 ```
 
-Within a minute, it checks the machine (GPU and driver, Python, disk, S3 access) and stops with a message if something is wrong. Then it carries on in the background, and **you can log out**. The machine then:
+Within a minute, it checks the machine (GPU and driver, Python, disk, S3 access, time left, budget left) and stops with a message if something is wrong. Then it carries on in the background, and **you can log out**. The machine then:
 
 1. installs the environment (`setup.sh gpu`) and downloads the prepared data from `s3://<bucket>/data/` (about 2 GB). The data is never rebuilt, unless a dataset is missing from S3: then the first machine that needs it prepares and uploads it (15–30+ min), and the other machines wait for it;
-2. checks determinism (`check_determinism.py`), once per GPU type and code commit (later machines reuse the result; if it fails, every machine stops);
-3. trains the next 5 runs no other machine has, one after another, uploading each one as it ends to `s3://<bucket>/runs/<sweep>/<run_id>/` (telemetry, checkpoints and dense dumps; telemetry also every 15 minutes while it trains);
-4. uploads its log and shuts itself down, after errors too.
+2. checks determinism (`check_determinism.py`), once per GPU type and code commit (later machines reuse the result; if it fails, every machine of that type stops). The check also measures the GPU's step time;
+3. trains the next runs no other machine has, one after another, uploading each one as it ends to `s3://<bucket>/runs/<sweep>/<run_id>/` (telemetry, checkpoints and dense dumps; telemetry also every 15 minutes while it trains);
+4. stops when the next run would not finish before its **deadline** (`deadline_hours = 23` after the machine booted, an hour inside AWS's 24 h cut-off), or when the batch's **budget** (`budget_gbp = 800`) is spent, or when no runs are left. Then it uploads its log and shuts itself down, after errors too.
+
+**The 24 h cut-off never costs a run.** Before claiming a run, a machine estimates how long it takes, at most: its steps × the step time measured on that GPU (then the real step times of the runs it has trained) × 1.2. It only claims a run that will be finished and uploaded by the deadline. A 3000-step run takes about 2.5 h on an A10G; the 9000-step `Dlong` runs about 7.5 h, so machines start them early in their day. If a run is still training at the deadline anyway, the machine stops it and gives it back, and the next machine retrains it. Every finished run is already in S3, so a machine that is cut off loses at most the run it was training.
+
+**Start as many machines as you like, whenever you get them, with the same command.** Each claims its runs in S3, so no run is trained twice, and the order does not depend on which machines you get. A machine that dies (a reclaimed spot instance, for example) gives its run back after an hour, and the next machine retrains it from step 0, with the same result. When a machine shuts down, start another until `status` shows nothing left to do.
+
+```bash
+python scripts/batch.py status configs/batches/dataset.toml --profile research-edge    # every sweep and machine, £ spent
+python scripts/batch.py release configs/batches/dataset.toml --crashed --profile research-edge   # retrain crashed runs
+tail -f ~/instab-batch.log                                                              # on the machine itself
+```
 
 If the machine already has a clone (you are re-running it), update it and start from the folder above it, so the command is the same:
 
 ```bash
-cd ~/instab && git pull && cd ~ && instab/scripts/aws_batch.sh configs/batches/pilot.toml
+cd ~/instab && git pull && cd ~ && instab/scripts/aws_batch.sh configs/batches/dataset.toml
 ```
 
 **Connected through Session Manager (`ssm-user`)?** The batch runs in its own session, so it should survive disconnecting, but this has not been checked with SSM yet. The first time, disconnect, reconnect after a minute, and check that `tail ~/instab-batch.log` is still moving.
 
-**Start as many machines as you like with the same command.** Each claims its runs in S3, so no run is trained twice. A machine that dies (a reclaimed spot instance, for example) gives its run back after an hour, and the next machine retrains it from step 0, with the same result.
+**After the first wave.** Once `status` shows the seed-0 runs done (about 100 runs, at most about £260), it is worth labelling them (`python analysis/label_runs.py <downloaded runs>/dataset --out datasets/wave0`) and checking each family's band (docs/RUNBOOK.md section 6). If a family never fails, or always fails at once, narrow its grid in `configs/sweeps/dataset.toml` and push. Runs already done keep their results, and new grid points get new run ids. Nothing needs to change for the batch to carry on.
 
-```bash
-python scripts/batch.py status configs/batches/pilot.toml --profile research-edge    # every sweep and machine
-python scripts/batch.py release configs/batches/pilot.toml --crashed --profile research-edge   # retrain crashed runs
-tail -f ~/instab-batch.log                                                            # on the machine itself
-```
-
-The results are in the same place and layout as any other run, so the analysis tools read them directly: `python analysis/plot_run.py pilot_lr/A-4-s0`.
+The results are in the same place and layout as any other run, so the analysis tools read them directly: `python analysis/plot_run.py dataset/A-8-s0`.
 
 | To change... | batch setting | e.g. |
 | --- | --- | --- |
-| **how many runs one machine trains** | `runs_per_machine` (0 = until none are left) | `runs_per_machine=3` |
+| **how many runs one machine trains** | `runs_per_machine` (0 = until none are left or the deadline) | `runs_per_machine=3` |
 | **which runs** | `sweeps` (spec files in [configs/sweeps/](configs/sweeps)), `only` (regex on run ids) | `only='^A-'` |
+| **how long a machine may live** | `deadline_hours` (hours after boot; 0 = no limit) | `deadline_hours=20` |
+| **the most the batch may cost** | `budget_gbp` (0 = no limit), priced with `instance_prices` | `budget_gbp=600` |
+| which runs come first | `order` (`by_seed`: waves of seeds; `listed`: file order) | `order=listed` |
 | runs at the same time per GPU | `runs_per_gpu` | `runs_per_gpu=2` |
 | upload checkpoints and dense dumps too | `upload_snapshots` | `upload_snapshots=false` |
 | stop starting runs after a time | `max_hours` (0 = no limit) | `max_hours=10` |
 | leave the machine on at the end | `shutdown` | `--no-shutdown` |
 | skip the determinism check | `determinism_check_steps` | `determinism_check_steps=0` |
 
-To change a setting for one machine, add it to the command (`... pilot.toml runs_per_machine=3`); `batch.py plan` takes the same. To change it for every machine, edit the batch file. For a new set of runs (the main dataset, after the pilot), write a sweep spec and copy the batch file to point at it. To rehearse the whole thing on a laptop, with a local folder instead of S3: `scripts/aws_batch.sh configs/batches/tiny_cpu.toml --foreground`.
+To change a setting for one machine, add it to the command (`... dataset.toml deadline_hours=20`); `batch.py plan` takes the same. To change it for every machine, edit the batch file and push. For a new set of runs, write a sweep spec and copy the batch file to point at it. To rehearse the whole thing on a laptop, with a local folder instead of S3: `scripts/aws_batch.sh configs/batches/tiny_cpu.toml --foreground`.
 
 #### What the machine needs
 
-- **A GPU instance and an AMI with the NVIDIA driver ≥ 570**, e.g. g6.xlarge (L4) or g5.xlarge (A10G) with an AWS Deep Learning Base GPU AMI (Ubuntu 24.04). Use **one instance type for the whole dataset**: bitwise replay only holds on the same GPU type.
+- **A GPU instance and an AMI with the NVIDIA driver ≥ 570**: g6.xlarge or g6.2xlarge (L4), or g5.xlarge (A10G), with an AWS Deep Learning Base GPU AMI (Ubuntu 24.04). Take whichever is available; one dataset can mix them. Bitwise replay only holds on the GPU type a run was trained on, so replay each run on its own type (`env.json`, or the `gpu` column of `runs.parquet`, says which). g6.xlarge and g6.2xlarge have the same GPU.
+- **A freshly launched machine.** `deadline_hours` counts from boot, so a machine that has been up for a while has less of its 24 h left (the command refuses one with under 2 h).
 - **A root volume of about 100 GB** (the command needs at least 30 GB free).
 - **An IAM role** (instance profile) that can `s3:ListBucket`, `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject` on the bucket. No keys are stored on the machine.
 - **Shutdown behaviour.** *Stop* (the EC2 default) keeps the disk, which is charged until you terminate the instance. *Terminate* deletes everything. Every run is in S3 before the machine shuts down, so *Terminate* is fine once a first machine has worked. `status` reports any upload that failed.
@@ -325,7 +333,7 @@ python analysis/plot_updates.py first-base         # downloads its checkpoints (
 python scripts/check_determinism.py --price-per-hour 0.79      # g6.xlarge; use your instance's £/h
 ```
 
-Sweeps need more disk (about 11 GB per run in flight) and should upload to S3 as runs finish; see [docs/RUNBOOK.md](docs/RUNBOOK.md). Bitwise replay only holds on the same GPU type, so keep using L4s for the whole dataset.
+Sweeps need more disk (about 11 GB per run in flight) and should upload to S3 as runs finish; see [docs/RUNBOOK.md](docs/RUNBOOK.md). Bitwise replay only holds on the same GPU type, so replay a run on the type it was trained on.
 
 ### Try everything on a laptop first
 
@@ -342,7 +350,7 @@ python analysis/label_runs.py runs/hello --out datasets/hello
 | Doc | What it covers |
 | --- | --- |
 | [configs/base.toml](configs/base.toml) | Every training setting, explained |
-| [configs/batches/pilot.toml](configs/batches/pilot.toml) | Every batch setting (many runs on AWS machines, one command each), explained |
+| [configs/batches/dataset.toml](configs/batches/dataset.toml) | The whole dataset, and every batch setting (many runs on AWS machines, one command each), explained |
 | [docs/MODEL.md](docs/MODEL.md) | The model explained from scratch, with a diagram showing where every recorded tensor sits |
 | [docs/ANALYSIS.md](docs/ANALYSIS.md) | Laptop setup from scratch (Windows, macOS, Linux; AWS sign-in) and the analysis tools: fetching, plotting and labelling runs, metrics from full snapshots |
 | [docs/LOCAL_TRAINING.md](docs/LOCAL_TRAINING.md) | Tiny training runs and the tests on a laptop |

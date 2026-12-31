@@ -53,9 +53,21 @@ Costed at the measured A10G price of about £2–2.5 per 3000-step run. A GPU th
 | Replays for dense data and snapshot analysis, bf16 twins, a second model size (RQ3) | – | 80–100 |
 | Reserve | – | 50–100 |
 
-`python scripts/batch.py plan configs/batches/pilot.toml` prints the estimate for the whole pilot: 72 runs, 228k steps, about 190 GPU-hours and **about £150** at the measured A10G step time, on 15 machines of 5 runs each (about 13 h per machine). Each machine adds about 0.3 h of setup; the determinism check adds about 0.5 h once per GPU type and commit. Spot instances cost less, and a reclaimed machine only loses the run it was training (README section 6).
+**Update (Dec 2026): the pilot and the main dataset are one batch.** `configs/batches/dataset.toml` trains wave 0 (one seed of everything, the pilot) before waves 1 and 2, and the depth-10 transfer runs last (DECISIONS.md D18). `python scripts/batch.py plan configs/batches/dataset.toml --offline` prints:
 
-Spend in this order and re-plan after the pilot. If the pilot shows no usable "fails after a healthy stretch" band for a family, drop the family (PLAN.md Phase 0).
+| Part | Runs | At most *(every run to its last step, A10G at £0.98/h)* |
+| --- | --- | --- |
+| Wave 0 (seed 0, the pilot) | 101 | £257 |
+| Wave 1 (seed 1) | 101 | £257 |
+| Wave 2 (seed 2; F and G have two seeds) + extra healthy controls | 87 | £222 |
+| Depth-10 transfer (`transfer_d10`, 1.8× per step) | 14 | £60 |
+| **Total** | **303** | **about £810, 828 GPU-hours** |
+
+Failing runs stop early, so the real cost is lower; how much lower depends on how many runs fail, which wave 0 will show. `budget_gbp = 800` stops the batch from claiming runs beyond that whatever happens, and leaves about £200 for replays, twins, the `scaled_mm` cross-check and reserve. `batch.py status` shows the spend so far, priced per instance type (`instance_prices`: g6.xlarge £0.79/h, g6.2xlarge £0.95/h, g5.xlarge £0.98/h).
+
+The L4 step time is not measured in this file yet. The L4 has half the A10G's memory bandwidth, and emulated FP8 is mostly elementwise work, so an L4 may be slower per step. It would then cost more per run than its lower hourly price suggests. Machines measure it themselves (determinism check, then their own runs) and plan their 23 hours with it. Once a few L4 runs are in, compare `hours` per run in the machines' `summary.json`, and prefer the cheaper type per run when both are available.
+
+Each machine lives at most 23 h (`deadline_hours`, an hour inside AWS's 24 h cut-off) and adds about 0.3 h of setup, so the dataset needs about 40 machine-days. The determinism check adds about 0.5 h once per GPU type and commit.
 
 ## Storage
 
@@ -69,7 +81,7 @@ Spend in this order and re-plan after the pilot. If the pilot shows no usable "f
 | Pinned host RAM for the ring buffer | about 3 GB per concurrent run |
 | Training data (1B tokens, uint16) | 2 GB |
 
-For 600 runs with about 40% failing, expect **about 1.5–2 TB** of checkpoints, against **about 30 GB of telemetry**. Telemetry is the dataset; checkpoints make replay cheaper and are what snapshot metrics (`analysis/plot_updates.py`) read. Every run is deterministic from step 0, so any state can be rebuilt by replaying.
+For 600 runs with about 40% failing, expect **about 1.5–2 TB** of checkpoints (about 1 TB for the 303 runs of `dataset.toml`, about $25 a month in S3), against **about 30 GB of telemetry**. Telemetry is the dataset; checkpoints make replay cheaper and are what snapshot metrics (`analysis/plot_updates.py`) read. Every run is deterministic from step 0, so any state can be rebuilt by replaying.
 
 - Size local disk for (runs in flight × 11 GB) + data + the runs not yet synced: at least 200 GB for 4 runs at once.
 - Batches (`scripts/aws_batch.sh`) upload each run with its snapshots as soon as it ends and then delete the local snapshots, so a machine needs only about 30 GB free whatever `runs_per_machine` is.

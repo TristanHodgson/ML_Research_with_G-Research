@@ -1,7 +1,7 @@
 # The Phase 1 dataset: every failure family of PLAN.md (A-G), combined runs and healthy controls, on the
 # 50M model (depth 8). Trained by configs/batches/dataset.toml, which orders the runs in waves by seed:
 #
-#   wave 0 (seed 0): one run of every grid point below, about 110 runs. This is the pilot: once it is in,
+#   wave 0 (seed 0): one run of every grid point below, about 100 runs. This is the pilot: once it is in,
 #                    every family's "fails after a healthy stretch" band can be read off (PLAN.md Phase 0).
 #   wave 1 (seed 1), wave 2 (seed 2): the same grid again with new seeds, so failure times vary.
 #   seeds 3-5: the extra healthy controls (group H).
