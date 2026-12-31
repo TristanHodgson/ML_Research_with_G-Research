@@ -18,12 +18,14 @@
 #   --no-shutdown   leave the machine on at the end (same as shutdown=false)
 set -euo pipefail
 
-usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
+usage() { sed -n '2,/^set -euo/p' "$SELF" | sed '$d; s/^# \{0,1\}//'; }
 say() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
 die() { printf '\nerror: %s\n' "$*" >&2; exit 1; }
 
+# Absolute paths before the cd: the background stage relaunches this script by its own path.
 CALLER_PWD="$PWD"
-REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+REPO="$(dirname "$(dirname "$SELF")")"
 cd "$REPO"
 
 BATCH="" FOREGROUND=0 ARGS=()
@@ -173,11 +175,17 @@ ln -sfn "$INSTAB_BATCH_LOG" "$HOME/instab-batch.log"
 echo
 if (( FOREGROUND )); then
   say "starting in the foreground; log: $INSTAB_BATCH_LOG"
-  "$0" "$BATCH" "${ARGS[@]}" 2>&1 | (trap '' INT; exec tee "$INSTAB_BATCH_LOG")  # tee outlives Ctrl-C
+  "$SELF" "$BATCH" "${ARGS[@]}" 2>&1 | (trap '' INT; exec tee "$INSTAB_BATCH_LOG")  # tee outlives Ctrl-C
   exit "${PIPESTATUS[0]}"
 fi
-setsid nohup "$0" "$BATCH" "${ARGS[@]}" >"$INSTAB_BATCH_LOG" 2>&1 </dev/null &
-say "started in the background (pid $!). You can log out now."
+setsid nohup "$SELF" "$BATCH" "${ARGS[@]}" >"$INSTAB_BATCH_LOG" 2>&1 </dev/null &
+pid=$!
+sleep 5  # setup takes minutes, so a background stage that has already exited failed to start
+if ! kill -0 "$pid" 2>/dev/null && ! grep -q "environment:" "$INSTAB_BATCH_LOG"; then
+  cat "$INSTAB_BATCH_LOG" >&2
+  die "the background stage did not start (log above, in $INSTAB_BATCH_LOG)"
+fi
+say "started in the background (pid $pid). You can log out now."
 echo "  follow it here:      tail -f ~/instab-batch.log"
 echo "  or from anywhere:    python scripts/batch.py status configs/batches/$(basename "$BATCH")"
 echo "  machine summary:     $UPLOAD_TO/_batches/$BATCH_NAME/$INSTAB_MACHINE/"

@@ -227,3 +227,25 @@ def test_two_machines_train_the_batch(batch_file, tmp_path, monkeypatch):
     sm = json.loads(store.get_text("_batches/unit/m2/summary.json"))
     assert [r["run"] for r in sm["runs"]] == ["unit/A-4-s0"] and sm["runs"][0]["uploaded"]
     assert "completed" in B.status(spec, store)
+
+
+@pytest.mark.slow
+def test_one_command_detaches_from_outside_the_repo(tmp_path):
+    """As on a fresh machine: `instab/scripts/aws_batch.sh <batch>` typed in the parent directory. The
+    background stage must start (it relaunches the script by its path) and finish the batch on its own."""
+    repo = Path.cwd()
+    env = dict(os.environ, HOME=str(tmp_path), INSTAB_RUNS_DIR=str(tmp_path / "runs"),
+               INSTAB_DATA_DIR=str(tmp_path / "data"))
+    r = subprocess.run([f"{repo.name}/scripts/aws_batch.sh", "configs/batches/tiny_cpu.toml", "only='^A-1-'",
+                        f"upload_to='{tmp_path / 'store'}'"], cwd=repo.parent, env=env,
+                       capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "started in the background" in r.stdout
+    log = tmp_path / "instab-batch.log"
+    for _ in range(240):
+        if "batch ended" in log.read_text():
+            break
+        time.sleep(0.5)
+    text = log.read_text()
+    assert "batch ended (exit code 0)" in text, text
+    assert json.loads((tmp_path / "store" / "tiny_cpu" / "A-1-s0" / "status.json").read_text())["state"] == "completed"
