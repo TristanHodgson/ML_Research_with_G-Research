@@ -12,6 +12,7 @@ configs/*.toml ──► config.py ──► trainer.py ─┬─► stats/*.par
    model.py + fp8.py + optim.py ─┘           └─► status.json, events.jsonl, train.log
    replay.py ◄── any checkpoint ─────────────────► dense/replay/*.pt     (any window, on request)
    sweep.py: spec.toml ─► many run configs ─► restart-safe GPU queue ─► scripts/train.py
+   batch.py: batch.toml ─► claims runs in S3 ─► sweep runs on this machine ─► uploads ─► shutdown
 
 ANALYSIS  analysis/                                                    reads the run directory
    labels.py ──► labels.json            dataset.py ──► runs / events / mechanisms .parquet
@@ -43,6 +44,7 @@ Training, in `instab/`:
 | `trainer.py` | Training loop, LR/momentum/WD schedules, online stop conditions, resume, hooks. |
 | `replay.py` | Re-run `[start, end)` from the nearest checkpoint, verify against the record, attach hooks. |
 | `sweep.py` | Expand a sweep spec into configs, run them as a restart-safe subprocess queue. |
+| `batch.py` | One machine's share of a batch: claim runs in S3 (conditional writes), train them, upload each run, report progress. Driven by `scripts/aws_batch.sh` (D16). |
 | `common.py` | Paths, logging, determinism switches, environment capture, atomic writes. |
 
 Analysis, in `analysis/` (details in [ANALYSIS.md](ANALYSIS.md#11-writing-your-own-analysis)):

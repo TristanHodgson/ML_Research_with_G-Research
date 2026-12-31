@@ -1,0 +1,13 @@
+# Rehearse a batch on a laptop: three tiny CPU runs, two per "machine", uploaded to a local folder
+# instead of S3. Every setting is explained in configs/batches/pilot.toml.
+#   scripts/aws_batch.sh configs/batches/tiny_cpu.toml --foreground      # the whole pipeline, about 2 min
+#   python scripts/batch.py status configs/batches/tiny_cpu.toml
+#   ls runs/_rehearsal_store/tiny_cpu/                                    # what S3 would hold
+# Run it twice: the second "machine" takes the run the first one left. Delete runs/_rehearsal_store to start over.
+sweeps = ["../sweeps/tiny_cpu.toml"]
+runs_per_machine = 2
+upload_to = "runs/_rehearsal_store"
+data_from = ""
+sync_every_minutes = 0
+determinism_check_steps = 0
+shutdown = false

@@ -53,6 +53,8 @@ Costed at the measured A10G price of about £2–2.5 per 3000-step run. A GPU th
 | Replays for dense data and snapshot analysis, bf16 twins, a second model size (RQ3) | – | 80–100 |
 | Reserve | – | 50–100 |
 
+`python scripts/batch.py plan configs/batches/pilot.toml` prints the estimate for the whole pilot: 72 runs, 228k steps, about 190 GPU-hours and **about £150** at the measured A10G step time, on 15 machines of 5 runs each (about 13 h per machine). Each machine adds about 0.3 h of setup; the determinism check adds about 0.5 h once per GPU type and commit. Spot instances cost less, and a reclaimed machine only loses the run it was training (README section 6).
+
 Spend in this order and re-plan after the pilot. If the pilot shows no usable "fails after a healthy stretch" band for a family, drop the family (PLAN.md Phase 0).
 
 ## Storage
@@ -70,6 +72,7 @@ Spend in this order and re-plan after the pilot. If the pilot shows no usable "f
 For 600 runs with about 40% failing, expect **about 1.5–2 TB** of checkpoints, against **about 30 GB of telemetry**. Telemetry is the dataset; checkpoints make replay cheaper and are what snapshot metrics (`analysis/plot_updates.py`) read. Every run is deterministic from step 0, so any state can be rebuilt by replaying.
 
 - Size local disk for (runs in flight × 11 GB) + data + the runs not yet synced: at least 200 GB for 4 runs at once.
+- Batches (`scripts/aws_batch.sh`) upload each run with its snapshots as soon as it ends and then delete the local snapshots, so a machine needs only about 30 GB free whatever `runs_per_machine` is.
 - Sync `runs/` to S3 as runs finish (`aws s3 sync runs s3://$BUCKET/runs --exclude '*/checkpoints/*' --exclude '*/dense/*'` for the cheap copy; checkpoints separately, as in the README).
 - If storage gets tight, set `checkpoint.keep_every = 0` for the main sweep. That keeps only step 0, the last checkpoint and the pre-failure window, so a healthy run takes 0.5 GB. The cost is a longer replay (from step 0) when dense data is needed outside the window.
 - Never delete `stats/`, `config.json`, `status.json` or `events.jsonl`.

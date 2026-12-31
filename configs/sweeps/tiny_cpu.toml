@@ -1,0 +1,13 @@
+# Three tiny runs that train in seconds on a laptop CPU, for rehearsing a batch (configs/batches/tiny_cpu.toml).
+#   python scripts/sweep.py list configs/sweeps/tiny_cpu.toml
+name = "tiny_cpu"
+base = "../tiny_cpu.toml"
+seeds = [0]
+
+[overrides]
+"schedule.num_steps" = 60
+
+[[group]]
+id = "A"
+family = ["A"]
+grid = { "optim.lr_scale" = [1, 2, 4] }

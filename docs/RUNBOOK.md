@@ -84,6 +84,40 @@ python scripts/train.py --config configs/base.toml --run-id try1 optim.lr_scale=
 python scripts/train.py --resume $INSTAB_RUNS_DIR/try1                    # continue
 ```
 
+## 5b. Batches: sweeps on many AWS machines, one command each
+
+`sweep.py run` keeps one machine busy while you look after it. A **batch** is how to run sweeps on many rented machines without staying logged in. The batch file (`configs/batches/*.toml`, every setting explained in `pilot.toml`) names the sweep specs and how many runs each machine trains. Usage is in the README, [section 6](../README.md#6-generate-the-dataset-on-aws-one-command-per-machine). In short:
+
+```bash
+python scripts/batch.py plan   configs/batches/pilot.toml --profile research-edge    # laptop: cost, and what is done
+instab/scripts/aws_batch.sh    configs/batches/pilot.toml                            # each machine, then log out
+python scripts/batch.py status configs/batches/pilot.toml --profile research-edge    # progress
+```
+
+**How machines share the work.** Each machine claims one run at a time by creating `<upload_to>/<sweep>/_claims/<run_id>/attempt-<k>.json` with a conditional write (S3 `If-None-Match: *`). Only one machine can create a given file, so two machines never get the same run. The machine rewrites its claim every 5 minutes. A claim not rewritten for `claim_timeout_minutes` (60) belongs to a dead machine, and the next machine claims `attempt-<k+1>` and retrains the run from step 0. When a run ends, its directory is synced to `<upload_to>/<sweep>/<run_id>/` (with `--delete`, so files left by a dead attempt go), then `result-<state>.json` marks it done. The local checkpoints are deleted after a successful upload, to free the disk.
+
+**Where to look.** Each machine writes `<upload_to>/_batches/<batch>/<machine>/summary.json` (state, runs, current step) and `batch.log` (the whole console output: setup, data, determinism check, every run). `batch.py status` reads them. Each run's own `train.log` and `stdout.log` are in its run directory.
+
+```bash
+aws s3 cp s3://$BUCKET/runs/_batches/pilot/<machine>/batch.log - --profile research-edge | tail -50
+```
+
+| Symptom (in `status` or `batch.log`) | What to do |
+| --- | --- |
+| A run is `crashed` | Read its `stdout.log` (traceback) in S3. Fix the cause, then `batch.py release <batch> --crashed`; the next machine retrains it. Machines do not retry it on their own, so a bug cannot burn money on every machine. |
+| A run is `stale` | Its machine stopped (spot reclaim, crash, manual stop). Nothing to do: the next machine started takes it over. |
+| A machine `stopped`: determinism check failed | Every machine stops, because the dataset would not replay. The report is in `<upload_to>/_determinism/<gpu>/<commit>.json`. Follow section 4, fix, commit, then start machines again (a new commit gets a new check). |
+| `UPLOAD FAILED` in a machine's reason | The run is still on that machine's disk (if its shutdown behaviour is *Stop*): start it, then `aws s3 sync` the run directory by hand. With *Terminate* it is gone: release it and let a machine retrain it. |
+| A machine waits for a dataset "another machine is preparing" | Normal for the first ~30 min on a new dataset. If no machine is preparing it (the one that was died), delete `<data_from>/<dataset>/_preparing.json`. |
+| The command stops at a check | It says why (no GPU, old driver, no Python ≥ 3.11, < 30 GB free, no S3 access). Nothing has started, and the machine stays on. |
+| `this AWS CLI is too old for conditional writes` | Handled automatically: the command installs a current AWS CLI into `.venv` and retries. |
+
+Notes:
+
+- **Same code on every machine.** Each machine clones `main` when you start it, and every run records its commit (`env.json`; `status` shows each machine's). Don't push changes that affect numerics while a batch is running.
+- **One GPU type per dataset.** Determinism is checked per GPU type, but replay only holds on the type a run was trained on.
+- **Spot instances** work, because a dead machine's run is retrained elsewhere; an interruption costs the hours that run had already trained.
+
 ## 6. Labels and the dataset
 
 ```bash
@@ -121,7 +155,7 @@ aws s3 sync $INSTAB_RUNS_DIR s3://$BUCKET/runs --exclude '*/checkpoints/*' --exc
 aws s3 sync $INSTAB_RUNS_DIR s3://$BUCKET/runs --region $REGION      # when runs finish: adds checkpoints and dense dumps
 ```
 
-Before shutting a rented box down: `sweep status` should show nothing `running`, and both syncs should be done.
+Before shutting a rented box down: `sweep status` should show nothing `running`, and both syncs should be done. (Batches do both on their own and shut the machine down; see section 5b.)
 
 ## Troubleshooting
 

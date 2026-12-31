@@ -1,0 +1,73 @@
+# A batch: what each rented machine does. This one trains the whole pilot (PLAN.md Phase 0): the three
+# pilot sweeps, 72 runs, 5 per machine. This file lists EVERY batch setting, with an explanation.
+#
+# 1. On your laptop, see what it will do and what it costs (and what is done already):
+#      python scripts/batch.py plan configs/batches/pilot.toml --profile research-edge
+# 2. On each fresh AWS GPU machine, run ONE command, then log out (README: "Generate the dataset on AWS"):
+#      git clone https://github.com/TristanHodgson/ML_Research_with_G-Research.git instab && instab/scripts/aws_batch.sh configs/batches/pilot.toml
+#    Start as many machines as you like: each one takes the next runs nobody has trained or is training.
+# 3. Follow it from anywhere:
+#      python scripts/batch.py status configs/batches/pilot.toml --profile research-edge
+#
+# Any setting can be changed for one machine without editing this file:
+#      instab/scripts/aws_batch.sh configs/batches/pilot.toml runs_per_machine=3 only='^A-'
+# For a new set of runs, copy this file and point `sweeps` at your own sweep spec(s) (configs/sweeps/).
+
+# Name of the batch: the machines' logs go to <upload_to>/_batches/<name>/. "" = the file name (pilot).
+name = ""
+
+# Which runs: sweep specs (relative to this file). Their runs are trained in this order.
+sweeps = ["../sweeps/pilot_lr.toml", "../sweeps/pilot_fp8.toml", "../sweeps/pilot_arch.toml"]
+
+# Only runs whose id matches this regular expression, e.g. "^A-" or "^(B-margin|C)-". "" = all of them.
+only = ""
+
+# How many runs ONE machine trains before it uploads everything and shuts down. 0 = keep going until no
+# runs are left (one machine then does the whole batch).
+runs_per_machine = 5
+
+# How many runs train at the same time on each GPU. 1 = one after another. A 50M model leaves a 24 GB GPU
+# partly idle, so 2 may give more runs per hour; measure it before relying on it (docs/BUDGET.md).
+runs_per_gpu = 1
+
+# Stop starting new runs after this many hours on the machine (runs already training finish). 0 = no limit.
+max_hours = 0
+
+# Where results go: each run to <upload_to>/<sweep>/<run_id>/, exactly as on the machine. An s3:// URL, or
+# a local folder (relative to the repo) to rehearse on a laptop (configs/batches/tiny_cpu.toml).
+upload_to = "s3://research-edge-t05-data-157970769766/runs"
+
+# Where prepared datasets are: <data_from>/<dataset>/ (README step 4 uploads them there). A dataset that
+# is missing is prepared by the first machine that needs it and uploaded for the others. "" = the machine
+# must already have it.
+data_from = "s3://research-edge-t05-data-157970769766/data"
+
+# AWS region of the bucket. "" = the AWS CLI's default.
+region = "eu-west-2"
+
+# Upload the full snapshots too (checkpoints and, for failed runs, dense dumps: about 1.2-3 GB more per
+# run). They are what analysis/plot_updates.py and replay use. false = telemetry, config and logs only.
+upload_snapshots = true
+
+# While a run trains, upload its telemetry this often (minutes), so analysis/plot_run.py can follow it.
+# 0 = upload only when the run ends.
+sync_every_minutes = 15
+
+# Before the first run, check that training is bitwise deterministic on this GPU type
+# (scripts/check_determinism.py with this many steps, about 0.5 h on an A10G). It runs once per GPU type and
+# code commit: later machines read the stored result. If it fails, every machine stops. 0 = skip.
+determinism_check_steps = 120
+
+# Shut the machine down when the batch ends (also after an error). Only on EC2: a laptop is never shut down.
+# false = leave it on (e.g. to look around afterwards). The EC2 instance's "shutdown behaviour" decides
+# whether that stops it (default: the disk survives) or terminates it.
+shutdown = true
+
+# A machine refreshes its claims every 5 minutes. A claim not refreshed for this long belongs to a machine
+# that died, and its run is given to the next machine that asks (it restarts from step 0).
+claim_timeout_minutes = 60
+
+# Only used for the estimates printed by `batch.py plan`: seconds per training step and £ per machine-hour.
+# 2.94 s/step was measured on an A10G (AWS g5.xlarge) for configs/base.toml (docs/BUDGET.md).
+seconds_per_step = 2.94
+gbp_per_hour = 0.8

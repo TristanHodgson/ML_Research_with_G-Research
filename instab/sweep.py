@@ -127,6 +127,20 @@ def status_table(sweep_dir: str | Path) -> dict[str, int]:
     return dict(Counter(run_state(sweep_dir, e["run_id"]) for e in read_manifest(sweep_dir)))
 
 
+def start_run(sweep_dir: Path, entry: dict, gpu: str) -> tuple[subprocess.Popen, bool]:
+    """Start one manifest entry as a `scripts/train.py` subprocess on `gpu` (an id, or "cpu").
+    A run directory that already has a config.json resumes from its checkpoints. Returns (process, resuming)."""
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES=gpu) if gpu != "cpu" else dict(os.environ)
+    run_dir = sweep_dir / entry["run_id"]
+    run_dir.mkdir(parents=True, exist_ok=True)
+    resuming = (run_dir / "config.json").exists()
+    cmd = [sys.executable, str(REPO_ROOT / "scripts" / "train.py")] + (
+        ["--resume", str(run_dir)] if resuming else ["--config-json", entry["config"]])
+    with open(run_dir / "stdout.log", "a") as log:  # the child keeps its own copy of the handle
+        proc = subprocess.Popen(cmd, cwd=REPO_ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
+    return proc, resuming
+
+
 def run_queue(sweep_dir: str | Path, gpus: list[str], per_gpu: int = 1, max_hours: float = 0.0,
               retry_crashed: int = 1, poll_s: float = 5.0, filter_re: str | None = None) -> None:
     """Run all unfinished runs of a sweep. Restart-safe: finished runs are skipped, others resume."""
@@ -153,15 +167,7 @@ def run_queue(sweep_dir: str | Path, gpus: list[str], per_gpu: int = 1, max_hour
             slot = free.pop(0)
             e = todo.pop(0)
             attempts[e["run_id"]] = attempts.get(e["run_id"], 0) + 1
-            gpu = slot.split("#")[0]
-            env = dict(os.environ, CUDA_VISIBLE_DEVICES=gpu) if gpu != "cpu" else dict(os.environ)
-            run_dir = sweep_dir / e["run_id"]
-            run_dir.mkdir(parents=True, exist_ok=True)
-            resuming = (run_dir / "config.json").exists()
-            cmd = [sys.executable, str(REPO_ROOT / "scripts" / "train.py")] + (
-                ["--resume", str(run_dir)] if resuming else ["--config-json", e["config"]])
-            with open(run_dir / "stdout.log", "a") as log:  # the child keeps its own copy of the handle
-                proc = subprocess.Popen(cmd, cwd=REPO_ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
+            proc, resuming = start_run(sweep_dir, e, slot.split("#")[0])
             running[slot] = (proc, e)
             print(f"[{time.strftime('%H:%M:%S')}] start {e['run_id']} on {slot}" + (" (resume)" if resuming else ""),
                   flush=True)

@@ -164,7 +164,60 @@ python analysis/label_runs.py runs/pilot_lr --out datasets/pilot_lr
 
 Before the first sweep on a new GPU, run `python scripts/check_determinism.py --price-per-hour 2.0`. It checks that replay is exact and measures the cost per run. See [docs/RUNBOOK.md](docs/RUNBOOK.md).
 
+### 6. Generate the dataset on AWS: one command per machine
+
+A **batch file** says which runs to train (sweep specs), how many runs each machine trains and where the results go. [configs/batches/pilot.toml](configs/batches/pilot.toml) is the whole pilot (72 runs, 5 per machine) and explains every setting. First, on your laptop, see what it will do and what it will cost:
+
+```bash
+python scripts/batch.py plan configs/batches/pilot.toml --profile research-edge   # runs, GPU-hours, £, machines, what is done
+```
+
+Then create an AWS GPU machine ([what it needs](#what-the-machine-needs)), log in, and run **one command**:
+
+```bash
+git clone https://github.com/TristanHodgson/ML_Research_with_G-Research.git instab && instab/scripts/aws_batch.sh configs/batches/pilot.toml
+```
+
+Within a minute, it checks the machine (GPU and driver, Python, disk, S3 access) and stops with a message if something is wrong. Then it carries on in the background, and **you can log out**. The machine then:
+
+1. installs the environment (`setup.sh gpu`) and downloads the prepared data from S3;
+2. checks determinism (`check_determinism.py`), once per GPU type and code commit (later machines reuse the result; if it fails, every machine stops);
+3. trains the next 5 runs no other machine has, one after another, uploading each one as it ends to `s3://<bucket>/runs/<sweep>/<run_id>/` (telemetry, checkpoints and dense dumps; telemetry also every 15 minutes while it trains);
+4. uploads its log and shuts itself down, after errors too.
+
+**Start as many machines as you like with the same command.** Each claims its runs in S3, so no run is trained twice. A machine that dies (a reclaimed spot instance, for example) gives its run back after an hour, and the next machine retrains it from step 0, with the same result.
+
+```bash
+python scripts/batch.py status configs/batches/pilot.toml --profile research-edge    # every sweep and machine
+python scripts/batch.py release configs/batches/pilot.toml --crashed --profile research-edge   # retrain crashed runs
+tail -f ~/instab-batch.log                                                            # on the machine itself
+```
+
+The results are in the same place and layout as any other run, so the analysis tools read them directly: `python analysis/plot_run.py pilot_lr/A-4-s0`.
+
+| To change... | batch setting | e.g. |
+| --- | --- | --- |
+| **how many runs one machine trains** | `runs_per_machine` (0 = until none are left) | `runs_per_machine=3` |
+| **which runs** | `sweeps` (spec files in [configs/sweeps/](configs/sweeps)), `only` (regex on run ids) | `only='^A-'` |
+| runs at the same time per GPU | `runs_per_gpu` | `runs_per_gpu=2` |
+| upload checkpoints and dense dumps too | `upload_snapshots` | `upload_snapshots=false` |
+| stop starting runs after a time | `max_hours` (0 = no limit) | `max_hours=10` |
+| leave the machine on at the end | `shutdown` | `--no-shutdown` |
+| skip the determinism check | `determinism_check_steps` | `determinism_check_steps=0` |
+
+To change a setting for one machine, add it to the command (`... pilot.toml runs_per_machine=3`); `batch.py plan` takes the same. To change it for every machine, edit the batch file. For a new set of runs (the main dataset, after the pilot), write a sweep spec and copy the batch file to point at it. To rehearse the whole thing on a laptop, with a local folder instead of S3: `scripts/aws_batch.sh configs/batches/tiny_cpu.toml --foreground`.
+
+#### What the machine needs
+
+- **A GPU instance and an AMI with the NVIDIA driver ≥ 570**, e.g. g6.xlarge (L4) or g5.xlarge (A10G) with an AWS Deep Learning Base GPU AMI (Ubuntu 24.04). Use **one instance type for the whole dataset**: bitwise replay only holds on the same GPU type.
+- **A root volume of about 100 GB** (the command needs at least 30 GB free).
+- **An IAM role** (instance profile) that can `s3:ListBucket`, `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject` on the bucket. No keys are stored on the machine.
+- **Shutdown behaviour.** *Stop* (the EC2 default) keeps the disk, which is charged until you terminate the instance. *Terminate* deletes everything. Every run is in S3 before the machine shuts down, so *Terminate* is fine once a first machine has worked. `status` reports any upload that failed.
+- If the repository is private, `git clone` asks for a GitHub username and a personal access token. That happens before anything is detached.
+
 ### First run on an AWS GPU box
+
+This is the manual, step-by-step way, useful the first time or for a single run. To generate the dataset, use the one command in [section 6](#6-generate-the-dataset-on-aws-one-command-per-machine).
 
 Start from a new AWS instance with the NVIDIA driver installed (≥ 570) and a terminal that may be plain `sh`. The GPU must support bf16 (compute capability ≥ 8.0). A T4 or V100 stops at start-up with `bf16 needs an Ampere or newer GPU`. We use **g6.xlarge (NVIDIA L4, 24 GB)**, which also has FP8 hardware, so the `scaled_mm` cross-check runs. Create the instance with a **root volume of about 100 GB**. Training reads the data and writes checkpoints on local disk, so an S3 bucket is only for copying results off.
 
@@ -281,10 +334,11 @@ python analysis/label_runs.py runs/hello --out datasets/hello
 | Doc | What it covers |
 | --- | --- |
 | [configs/base.toml](configs/base.toml) | Every training setting, explained |
+| [configs/batches/pilot.toml](configs/batches/pilot.toml) | Every batch setting (many runs on AWS machines, one command each), explained |
 | [docs/MODEL.md](docs/MODEL.md) | The model explained from scratch, with a diagram showing where every recorded tensor sits |
 | [docs/ANALYSIS.md](docs/ANALYSIS.md) | Laptop setup from scratch (Windows, macOS, Linux; AWS sign-in) and the analysis tools: fetching, plotting and labelling runs, metrics from full snapshots |
 | [docs/LOCAL_TRAINING.md](docs/LOCAL_TRAINING.md) | Tiny training runs and the tests on a laptop |
-| [docs/RUNBOOK.md](docs/RUNBOOK.md) | Setting up a GPU machine, the pilot, sweeps, troubleshooting |
+| [docs/RUNBOOK.md](docs/RUNBOOK.md) | Setting up a GPU machine, the pilot, sweeps, batches on AWS, troubleshooting |
 | [docs/DATASET.md](docs/DATASET.md) | What a run writes, the label definitions, how not to leak the answer into features |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | How the code fits together |
 | [docs/BUDGET.md](docs/BUDGET.md) | Compute and storage estimates against the £1000 budget |
