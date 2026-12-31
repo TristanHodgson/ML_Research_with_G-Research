@@ -1,23 +1,13 @@
 """
-Full snapshots of a run: saved copies of every weight, and metrics computed from them.
+Full snapshots of a run (saved copies of every weight) and metrics computed from them (docs/ANALYSIS.md#9):
 
-The telemetry (stats/*.parquet) keeps a dozen summary numbers per tensor per step. Snapshots keep the
-tensors themselves, so anything about their structure, or about how they moved between two points in
-training, can be computed afterwards. A run has up to three kinds:
-
-  checkpoints/ckpt_SSSSSS.pt     every checkpoint.every steps while training; when the run ends, step 0,
-                                 multiples of checkpoint.keep_every, the last one and the 500 steps before
-                                 a failure are kept (docs/BUDGET.md)
+  checkpoints/ckpt_SSSSSS.pt     the checkpoints kept after retention (docs/BUDGET.md)
   dense/dense_TTTTTT.pt          the ring buffer: the last few steps before a NaN (failed runs only)
-  dense/replay/dense_TTTTTT.pt   any window you like, recreated on the GPU machine with
-                                 python scripts/replay.py RUN --start A --end B --dump-dense --params-only
+  dense/replay/dense_TTTTTT.pt   any window, recreated with scripts/replay.py RUN --start A --end B --dump-dense --params-only
 
-Every snapshot gets a `step`: the step whose start it records, i.e. the weights after `step` optimizer
-updates. A checkpoint file is already named that way; a dense file is named after the update it has just
-applied, so dense_T.pt is step T + 1.
-
-update_coherence() is the worked example. To add another snapshot metric, follow it: iterate over
-find_snapshots(), load_params() each one, and compare consecutive ones.
+Every snapshot gets a `step`: the step whose start it records. ckpt_S.pt is step S; dense_T.pt was written after
+update T, so it is step T + 1. To add a snapshot metric, follow update_coherence(): iterate over find_snapshots(),
+load_params() each one and compare consecutive ones.
 """
 
 from __future__ import annotations
@@ -91,20 +81,13 @@ def interval_edges(steps: list[int], min_steps: int) -> list[int]:
 
 
 def update_coherence(run_dir: str | Path, min_steps: int = 10, steps: list[int] | None = None) -> pd.DataFrame:
-    """How directly each parameter moved between consecutive snapshots a < b:
+    """How directly each parameter moved between consecutive snapshots a < b (docs/ANALYSIS.md#9):
 
         coherence = |W(b) - W(a)| / sum over t = a .. b-1 of |dW_t|        (Frobenius norms)
 
-    The numerator, how far the weights ended up from where they started, needs the two snapshots. The
-    denominator, how far they travelled to get there, adds up the per-step update sizes the telemetry
-    records (stat `rms` of kind `update`, times sqrt(numel); for all parameters together, the scalar
-    `update_norm`). Neither source gives the ratio on its own.
-
-    It lies between 0 and 1:
-      * near 1: every step pushed the same way (steady drift, e.g. weights growing without bound);
-      * near 1/sqrt(n) over n steps (column `random_walk`): the steps were as uncorrelated as a random walk;
-      * well below that: successive updates cancel out (oscillation), the signature of a learning rate at
-        the edge of stability.
+    The displacement needs the two snapshots; the path length adds up the per-step update sizes the telemetry
+    records (stat `rms` of kind `update`, times sqrt(numel); for all parameters, the scalar `update_norm`).
+    1 = steady drift, 1/sqrt(n) over n steps (column `random_walk`) = a random walk, well below = oscillation.
 
     Returns one row per (interval, tensor), plus a row named ALL for every parameter together, with columns
     start, end, steps, name, layer, module, displacement, path_length, coherence, random_walk.

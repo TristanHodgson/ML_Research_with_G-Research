@@ -1,13 +1,7 @@
 """
-Training loop. One `Trainer` class serves three uses, so that they share the exact same step code:
-
-  * fresh runs        Trainer(cfg, run_dir).run()
-  * resumed runs      Trainer.from_run_dir(run_dir).run()   (after preemption; bitwise identical continuation)
-  * replay            instab.replay (load a checkpoint, re-run steps, optionally with extra hooks)
-
-Run directory layout (see docs/DATASET.md):
-  config.json  env.json  git.diff  status.json  events.jsonl  train.log
-  checkpoints/ckpt_XXXXXX.pt  stats/{tensors,scalars}_*.parquet  dense/dense_XXXXXX.pt
+Training loop. One `Trainer` serves fresh runs (`Trainer(cfg, run_dir).run()`), resumed runs
+(`Trainer.from_run_dir(run_dir).run()`, bitwise identical to an uninterrupted run) and replay (instab/replay.py),
+so all three share the same step code. The run directory layout is in docs/DATASET.md.
 """
 
 from __future__ import annotations
@@ -24,15 +18,15 @@ from pathlib import Path
 import torch
 
 from instab import fp8 as fp8mod
-from instab import optim as optmod
 from instab.attention import resolve_backend
 from instab.checkpoint import (RingBuffer, apply_retention, list_checkpoints, load_checkpoint, save_checkpoint)
 from instab.common import (atomic_write_json, atomic_write_text, autodetect_device, compute_dtype_for,
-                           configure_compile, configure_determinism, resolve_dataset, environment_info, git_diff,
-                           runs_root, setup_logging)
-from instab.config import OptimConfig, RunConfig, config_from_json, save_config, trajectory_hash
+                           configure_determinism, environment_info, git_diff, resolve_dataset, runs_root, set_compile,
+                           setup_logging)
+from instab.config import OptimConfig, RunConfig, config_from_json, run_steps, save_config, trajectory_hash
 from instab.data import BatchSource, TokenFile, val_batches
 from instab.model import build_model
+from instab.optim import setup_optimizer
 from instab.telemetry import S, StatsWriter, Telemetry, foreach_stats, truncate_from
 
 log = logging.getLogger("instab")
@@ -92,23 +86,25 @@ class FailureMonitor:
     ema_beta: float = 0.9
 
     def update(self, step: int, loss: float, nonfinite: bool) -> str | None:
+        """The reason to stop at this step ("nonfinite", "loss_ceiling", "divergence"), or None."""
         if self.stop_reason is not None:
             return None
+        reason = None
         if nonfinite or not math.isfinite(loss):
-            return self._stop("nonfinite", step)
-        self.ema = self.ema_beta * self.ema + (1 - self.ema_beta) * loss
-        self.n += 1
-        ema = self.ema / (1 - self.ema_beta ** self.n)
-        if ema > self.ceiling and step >= self.min_steps:
-            return self._stop("loss_ceiling", step)
-        self.min_ema = min(self.min_ema, ema)
-        self.above = self.above + 1 if ema - self.min_ema > self.delta else 0
-        if self.above >= self.patience and step >= self.min_steps:
-            return self._stop("divergence", step)
-        return None
-
-    def _stop(self, reason, step):
-        self.stop_reason, self.stop_step = reason, step
+            reason = "nonfinite"
+        else:
+            self.ema = self.ema_beta * self.ema + (1 - self.ema_beta) * loss
+            self.n += 1
+            ema = self.smoothed()
+            if ema > self.ceiling and step >= self.min_steps:
+                reason = "loss_ceiling"
+            else:
+                self.min_ema = min(self.min_ema, ema)
+                self.above = self.above + 1 if ema - self.min_ema > self.delta else 0
+                if self.above >= self.patience and step >= self.min_steps:
+                    reason = "divergence"
+        if reason:
+            self.stop_reason, self.stop_step = reason, step
         return reason
 
     def smoothed(self) -> float:
@@ -118,8 +114,7 @@ class FailureMonitor:
         return {k: getattr(self, k) for k in ("ema", "n", "min_ema", "above", "stop_reason", "stop_step")}
 
     def load_state_dict(self, d):
-        for k, v in d.items():
-            setattr(self, k, v)
+        vars(self).update(d)
 
 
 @dataclass
@@ -139,11 +134,7 @@ class Trainer:
         rt = cfg.runtime
         self.device = torch.device(rt.device or autodetect_device())
         configure_determinism(rt.deterministic)
-        compile_on = rt.compile and self.device.type == "cuda"
-        if compile_on:
-            configure_compile()
-        fp8mod.set_compile(compile_on)
-        optmod.set_compile(compile_on)
+        set_compile(rt.compile and self.device.type == "cuda")
         self.dtype = compute_dtype_for(self.device.type)
 
         # --- data
@@ -170,7 +161,7 @@ class Trainer:
         self.param_names = {p: n for n, p in self.model.named_parameters()}
 
         # --- optimizer
-        self.opt = optmod.setup_optimizer(self.model, cfg.optim)
+        self.opt = setup_optimizer(self.model, cfg.optim)
 
         # --- telemetry
         self.tel = Telemetry(self.device, cfg.telemetry)
@@ -184,9 +175,7 @@ class Trainer:
         cc = cfg.checkpoint
         self.ring = RingBuffer(cc.ring_size, self.device, cc.ring_grads, cc.ring_optimizer) if self.write else None
 
-        self.step = 0
-        self.tokens = 0
-        self.total_time = 0.0
+        self.step, self.tokens, self.total_time = 0, 0, 0.0
         self.hooks: list = []  # callables(trainer, phase, **kw); used by replay to add features
         self.writer: StatsWriter | None = None
 
@@ -216,16 +205,15 @@ class Trainer:
         tokens = s.num_steps * c.data.total_batch_size
         unique = self.batches.N * c.model.seq_len
         n = human_count
+        prec = "bf16 (FP8 off)"
         if f.enabled:
             prec = (f"FP8 ({len(self.fp8_layers)} layers), {f.fwd_format} fwd / {f.bwd_format} grads, {f.scaling} "
                     f"scaling, {f.granularity} scales" + (", pow2" if f.pow2_scales else "")
                     + (f", margin {f.margin}" if f.margin else "") + f", {f.backend}")
-        else:
-            prec = "bf16 (FP8 off)"
         mo = o.matrix_optimizer
         mwd = o.weight_decay if mo == "muon" else o.adamw_matrix_wd
         sub = f", first {n(unique)} used" if c.data.subset_tokens else ""
-        lines = [
+        return "\n".join([
             f"model      depth {d.n_layer}, width {d.n_embd}, {d.n_head} heads, seq {d.seq_len}, vocab {d.vocab_size}, "
             f"mlp {c.model.mlp}; {n(pc['total'])} params ({n(pc['blocks'])} in blocks)",
             f"precision  {prec}",
@@ -241,10 +229,7 @@ class Trainer:
             f"hardware   {self.device}, {c.data.device_batch_size} x {c.model.seq_len} per micro-step, "
             f"{self.grad_accum} micro-steps per step, attention {self.model.ctx.attn_backend}",
             f"seed       {c.seed} (data order {c.data_seed})",
-        ]
-        if self.run_dir is not None:
-            lines.append(f"output     {self.run_dir}")
-        return "\n".join(lines)
+        ] + ([f"output     {self.run_dir}"] if self.run_dir is not None else []))
 
     # ------------------------------------------------------------------ state
     def state_dict(self) -> dict:
@@ -272,12 +257,7 @@ class Trainer:
         self.model.restore_buffers()
         self.opt.load_state_dict(sd["optimizer"])
         self.monitor.load_state_dict(sd["monitor"])
-        self.tokens = sd["loop"]["tokens"]
-        self.total_time = sd["loop"]["total_time"]
-        self.step = sd["step"]
-
-    def load_checkpoint(self, step: int, run_dir: str | Path | None = None, strict_hash: bool = True) -> None:
-        self.load_state_dict(load_checkpoint(run_dir or self.run_dir, step), strict_hash=strict_hash)
+        self.tokens, self.total_time, self.step = sd["loop"]["tokens"], sd["loop"]["total_time"], sd["step"]
 
     # ------------------------------------------------------------------ steps
     def _set_hparams(self, step: int) -> dict:
@@ -295,7 +275,6 @@ class Trainer:
     def _call_hooks(self, phase: str, **kw) -> None:
         for h in self.hooks:
             h(self, phase, **kw)
-
     def train_step(self) -> StepOutput:
         """Run one optimizer step (all micro-steps). Returns per-step scalars and tensor stats."""
         step = self.step
@@ -331,7 +310,7 @@ class Trainer:
             tel.record_many(names, "grad", foreach_stats(grads))
         before = [p.detach().clone() for p in params]
         self._call_hooks("before_optimizer", step=step)
-        if self.ring is not None:
+        if self.ring:
             self.ring.wait()
         opt.step()
         updates = torch._foreach_sub([p.detach() for p in params], before)
@@ -346,7 +325,7 @@ class Trainer:
                 if sel:
                     tel.record_many([n for n, _ in sel], kind, foreach_stats([t for _, t in sel]))
         del updates
-        if self.ring is not None and step % self.cfg.checkpoint.ring_every == 0:
+        if self.ring and step % self.cfg.checkpoint.ring_every == 0:
             self.ring.snapshot(step, model, opt, self.param_names)
         self._call_hooks("after_optimizer", step=step)
         model.zero_grad(set_to_none=True)
@@ -386,8 +365,7 @@ class Trainer:
     def evaluate(self) -> float:
         """Validation loss (nats/token) with FP8 disabled, telemetry off. Does not change any training state."""
         model = self.model
-        tel_prev = model.ctx.telemetry
-        model.ctx.telemetry = None
+        tel_prev, model.ctx.telemetry = model.ctx.telemetry, None
         total, n = torch.zeros((), device=self.device), 0
         with fp8mod.fp8_disabled(model):
             for x, y in val_batches(self.val_data, self.cfg.model.seq_len, self.cfg.data.device_batch_size,
@@ -426,9 +404,10 @@ class Trainer:
         env = environment_info(self.device.type)
         env["data"] = {"dir": str(self.data_dir), "meta": self.train_data.meta}
         env["model"] = self.describe()
-        atomic_write_json(rd / ("env.json" if not resume else f"env_resume_{self.step:06d}.json"), env)
+        suffix = f"_resume_{self.step:06d}" if resume else ""
+        atomic_write_json(rd / f"env{suffix}.json", env)
         if env["git"]["dirty"]:
-            atomic_write_text(rd / ("git.diff" if not resume else f"git_resume_{self.step:06d}.diff"), git_diff())
+            atomic_write_text(rd / f"git{suffix}.diff", git_diff())
 
     def run(self, resume: bool | None = None) -> dict:
         """Train to completion or until the failure monitor stops the run. Resumes if checkpoints exist."""
@@ -438,7 +417,7 @@ class Trainer:
             resume = bool(list_checkpoints(self.run_dir)) and (self.run_dir / "status.json").exists()
         if resume:
             last = list_checkpoints(self.run_dir)[-1]
-            self.load_checkpoint(last)
+            self.load_state_dict(load_checkpoint(self.run_dir, last))
             truncate_from(self.run_dir, last)
         self._prepare_run_dir(resume)
         self.writer = StatsWriter(self.run_dir, self.tel)
@@ -450,17 +429,10 @@ class Trainer:
         self._status("running")
         stop_at = None
         state = "crashed"
-        last_step = cfg.schedule.num_steps
-        if cfg.runtime.max_steps > 0:
-            last_step = min(last_step, cfg.runtime.max_steps)
         try:
-            while self.step < last_step:
-                if stop_at is not None and self.step > stop_at:
-                    break
-                val_loss = float("nan")
+            while self.step < run_steps(cfg) and (stop_at is None or self.step <= stop_at):
                 ev = cfg.runtime.eval_every
-                if ev > 0 and self.step % ev == 0:
-                    val_loss = self.evaluate()
+                val_loss = self.evaluate() if ev > 0 and self.step % ev == 0 else float("nan")
                 out = self.train_step()
                 out.scalars["val_loss"] = val_loss
                 nonfinite = out.scalars["nonfinite_grads"] > 0 or out.scalars["nonfinite_params"] > 0
@@ -475,7 +447,7 @@ class Trainer:
                 if reason:
                     log.warning(f"stop condition '{reason}' at step {out.step}")
                     self._event("stop_condition", reason=reason, at_step=out.step)
-                    if self.ring is not None and self.ring.size > 0:
+                    if self.ring and self.ring.size > 0:
                         paths = self.ring.dump(self.run_dir / "dense")
                         self._event("dense_dump", files=[p.name for p in paths])
                     if reason == "nonfinite":
@@ -500,11 +472,9 @@ class Trainer:
             raise
         # A paused run will continue later, and any of its checkpoints may yet fall inside the
         # pre-failure window, so retention waits until the run really ends.
-        deleted = []
-        if state != "paused":
-            cc = cfg.checkpoint
-            deleted = apply_retention(self.run_dir, cc.retention, cc.keep_every, cc.pre_failure_window,
-                                      self.monitor.stop_step)
+        cc = cfg.checkpoint
+        deleted = [] if state == "paused" else apply_retention(self.run_dir, cc.retention, cc.keep_every,
+                                                               cc.pre_failure_window, self.monitor.stop_step)
         if deleted:
             self._event("retention", deleted=deleted)
         self._status(state)

@@ -23,13 +23,9 @@ def setup_logging(level=logging.INFO, logfile: str | Path | None = None) -> None
     root = logging.getLogger("instab")
     root.setLevel(level)
     root.handlers.clear()
-    h = logging.StreamHandler(sys.stdout)
-    h.setFormatter(fmt)
-    root.addHandler(h)
-    if logfile is not None:
-        fh = logging.FileHandler(logfile)
-        fh.setFormatter(fmt)
-        root.addHandler(fh)
+    for h in [logging.StreamHandler(sys.stdout)] + ([logging.FileHandler(logfile)] if logfile is not None else []):
+        h.setFormatter(fmt)
+        root.addHandler(h)
     root.propagate = False
 
 
@@ -57,20 +53,14 @@ def list_datasets() -> list[str]:
 
 
 def runs_root(cfg_runs_dir: str = "") -> Path:
-    if cfg_runs_dir:
-        return Path(cfg_runs_dir)
-    return Path(os.environ.get("INSTAB_RUNS_DIR", REPO_ROOT / "runs"))
+    return Path(cfg_runs_dir or os.environ.get("INSTAB_RUNS_DIR", REPO_ROOT / "runs"))
 
 
 # ----------------------------------------------------------------------------
 # Devices and determinism
 
 def autodetect_device() -> str:
-    if torch.cuda.is_available():
-        return "cuda"
-    if torch.backends.mps.is_available():
-        return "mps"
-    return "cpu"
+    return "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
 
 
 def compute_dtype_for(device: str) -> torch.dtype:
@@ -82,8 +72,6 @@ def compute_dtype_for(device: str) -> torch.dtype:
 
 def configure_determinism(deterministic: bool) -> None:
     """Call before any CUDA work. Bitwise-reproducible training is required for checkpoint replay."""
-    # cuBLAS needs a fixed workspace config to be deterministic; must be set before the handle exists.
-    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     torch.use_deterministic_algorithms(deterministic, warn_only=False)
     torch.backends.cudnn.deterministic = deterministic
     torch.backends.cudnn.benchmark = False
@@ -94,11 +82,28 @@ def configure_determinism(deterministic: bool) -> None:
     torch.backends.cudnn.allow_tf32 = True
 
 
-def configure_compile() -> None:
-    import torch._dynamo.config as dcfg
-    # The quantiser is compiled once per (shape, role); there are ~10 of each in a model.
-    dcfg.recompile_limit = 64
-    dcfg.accumulated_recompile_limit = 1024
+_compile_on = False
+_compiled: dict = {}
+
+
+def set_compile(enabled: bool) -> None:
+    """Whether maybe_compiled() compiles the fused kernels (the FP8 quantiser and the optimizer steps)."""
+    global _compile_on
+    _compile_on = enabled
+    if enabled:
+        import torch._dynamo.config as dcfg
+        # The quantiser is compiled once per (shape, role); there are ~10 of each in a model.
+        dcfg.recompile_limit = 64
+        dcfg.accumulated_recompile_limit = 1024
+
+
+def maybe_compiled(fn, on_cuda: bool):
+    """`fn` through torch.compile if compiling is on and the data is on a GPU, else `fn` itself."""
+    if not (_compile_on and on_cuda):
+        return fn
+    if fn not in _compiled:
+        _compiled[fn] = torch.compile(fn, dynamic=False, fullgraph=True)
+    return _compiled[fn]
 
 
 # ----------------------------------------------------------------------------

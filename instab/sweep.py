@@ -1,25 +1,11 @@
 """
 Sweeps: expand a spec of failure families x severities x seeds into run configs, and run them.
 
-Spec (TOML), e.g. configs/sweeps/pilot_lr.toml:
-
-    name = "pilot_lr"
-    base = "../base.toml"                 # relative to this file
-    seeds = [0, 1]
-    [overrides]                           # applied to every run
-    "runtime.max_steps" = 1500
-
-    [[group]]
-    id = "A"                              # used in run ids
-    family = ["A"]                        # experiment.family (metadata only)
-    overrides = { }                       # fixed for this group
-    grid = { "optim.lr_scale" = [1, 2, 4, 8, 16] }   # cartesian product; becomes experiment.severity
-
-Each (group, grid point, seed) becomes runs/<sweep>/<id>-<grid slug>-s<seed>/ with a fully resolved
-config.json. `manifest.jsonl` in the sweep directory lists them all.
-
-The runner (run_queue) executes pending runs as subprocesses, several per GPU, skipping finished runs
-and resuming interrupted ones, so it can simply be restarted after a preemption.
+A spec (configs/sweeps/*.toml; pilot_lr.toml is a short example) has a `name`, an optional `base` config, `seeds`,
+shared `[overrides]` and `[[group]]`s, each with an `id`, a `family`, its own `overrides` and a `grid` (cartesian
+product; becomes experiment.severity). Each (group, grid point, seed) becomes runs/<sweep>/<id>-<grid slug>-s<seed>/,
+listed in the sweep's manifest.jsonl. run_queue runs pending runs as subprocesses, several per GPU, skipping
+finished runs and resuming interrupted ones, so it can simply be restarted.
 """
 
 from __future__ import annotations
@@ -74,8 +60,7 @@ def expand(spec_path: str | Path) -> tuple[str, list[RunConfig]]:
                 validate(cfg)
                 runs.append(cfg)
     ids = [r.run_id for r in runs]
-    dup = {i for i in ids if ids.count(i) > 1}
-    if dup:
+    if dup := {i for i in ids if ids.count(i) > 1}:
         raise ValueError(f"duplicate run ids in sweep: {sorted(dup)[:5]}")
     return name, runs
 

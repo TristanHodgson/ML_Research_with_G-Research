@@ -24,17 +24,14 @@ completed and stopped (failed) runs, since a training failure is a valid outcome
 only if the process crashed.
 """
 
+import argparse
 import os
+import sys
+from pathlib import Path
 
-os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")  # before torch initialises cuBLAS
-
-import argparse  # noqa: E402
-import sys  # noqa: E402
-from pathlib import Path  # noqa: E402
-
-from instab.common import REPO_ROOT, setup_logging  # noqa: E402
-from instab.config import ALLOWED, config_from_json, flatten, load_config, to_dict, validate  # noqa: E402
-from instab.trainer import Trainer, new_run_dir  # noqa: E402
+from instab.common import REPO_ROOT, setup_logging
+from instab.config import ALLOWED, config_from_json, flatten, load_config, to_dict, validate
+from instab.trainer import Trainer, new_run_dir
 
 DEFAULT_CONFIG = REPO_ROOT / "configs" / "base.toml"
 

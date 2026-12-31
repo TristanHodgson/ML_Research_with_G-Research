@@ -1,24 +1,11 @@
 """
-Batches: what one rented machine does, from a blank box to results in S3.
+Batches: what one rented machine does, from a blank box to results in S3 (DECISIONS D16, D18; RUNBOOK 5b).
 
-A batch file (configs/batches/*.toml) names sweep specs (which runs exist) and how many of them one
-machine trains (`runs_per_machine`). `scripts/aws_batch.sh` sets the machine up and then calls
-`BatchRunner.run`, which:
-
-1. fetches the prepared datasets the runs need from `data_from` (and prepares and uploads one that is missing),
-2. checks bitwise determinism on this GPU type, once per GPU type and code commit (`determinism_check_steps`),
-3. claims runs one at a time and trains them, `runs_per_gpu` at once on each GPU, uploading each run
-   directory to `upload_to` as soon as the run ends (its telemetry also every `sync_every_minutes` during it),
-4. keeps a summary of the machine in the store, which `scripts/batch.py status` shows from anywhere.
-
-Machines may be cut off after a fixed time (24 h on our AWS account). With `deadline_hours`, a machine only
-claims a run it expects to finish and upload before that many hours after boot: the estimate is the run's
-steps x the base config's measured seconds per step on this GPU (determinism check, then the runs it has
-trained) x relative_step_cost(cfg) x SAFETY. A run still training at the deadline is stopped and given back.
-With `budget_gbp`, machines stop claiming once the batch's machines (from their summaries) have cost that much.
-
-Any number of machines can run the same batch at once. They share the work through claim files in
-the store, created with a conditional write (S3 `If-None-Match: *`), so no run is trained twice:
+A batch file (configs/batches/*.toml; dataset.toml explains every setting) names sweep specs and how many runs one
+machine trains. `scripts/aws_batch.sh` sets the machine up and calls `BatchRunner.run`, which fetches the data,
+checks determinism once per GPU type and commit, then claims and trains runs, uploading each one as it ends.
+Any number of machines share the work through claim files created with a conditional write (S3
+`If-None-Match: *`), so no run is trained twice:
 
     <upload_to>/<sweep>/<run_id>/...                           the run directory, exactly as on the machine
     <upload_to>/<sweep>/_claims/<run_id>/attempt-<k>.json      a machine's claim, rewritten every few minutes
@@ -26,13 +13,11 @@ the store, created with a conditional write (S3 `If-None-Match: *`), so no run i
     <upload_to>/_batches/<batch>/<machine>/                    batch.log and summary.json of each machine
     <upload_to>/_determinism/<gpu>/<commit>.json               determinism reports
 
-A claim its machine has not refreshed for `claim_timeout_minutes` is taken over (that machine died),
-and the run starts again from step 0. Runs are deterministic, so the result is the same.
+A claim not refreshed for `claim_timeout_minutes` is taken over and the run restarts from step 0 (same result).
 Folders starting with "_" are not runs: analysis/dataset.py skips them.
 
-Only the standard library and instab.config (also standard library only) are imported at the top,
-because scripts/aws_batch.sh runs the preflight with the system Python before the venv and torch
-exist. Imports that need torch are made inside the functions that use them.
+Only the standard library and instab.config are imported at the top: scripts/aws_batch.sh runs the preflight
+with the system Python, before the venv and torch exist.
 """
 
 from __future__ import annotations
@@ -49,12 +34,13 @@ import sys
 import tempfile
 import time
 import tomllib
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from instab.config import apply_overrides, from_dict
+from instab.config import apply_overrides, from_dict, run_steps
 
 REPO_ROOT = Path(__file__).resolve().parent.parent  # == instab.common.REPO_ROOT, which imports torch
 
@@ -134,35 +120,23 @@ def validate_batch(s: BatchSpec) -> None:
         re.compile(s.only)
     except re.error as e:
         errors.append(f"only = {s.only!r}: not a regular expression ({e})")
-    if s.runs_per_machine < 0:
-        errors.append("runs_per_machine: must be >= 0 (0 = no limit)")
-    if s.runs_per_gpu < 1:
-        errors.append("runs_per_gpu: must be >= 1")
-    if s.max_hours < 0:
-        errors.append("max_hours: must be >= 0 (0 = no limit)")
-    if not s.upload_to:
-        errors.append("upload_to: say where results go, e.g. \"s3://<bucket>/runs\"")
-    for key in ("upload_to", "data_from"):
-        v = getattr(s, key)
-        if v.startswith("s3://") and not v[5:].split("/")[0]:
-            errors.append(f"{key} = {v!r}: no bucket name")
-    if s.sync_every_minutes < 0:
-        errors.append("sync_every_minutes: must be >= 0 (0 = only when a run ends)")
-    if s.determinism_check_steps != 0 and s.determinism_check_steps < 30:
-        errors.append("determinism_check_steps: 0 (skip) or at least 30")
-    if s.claim_timeout_minutes < 3 * HEARTBEAT_MINUTES:
-        errors.append(f"claim_timeout_minutes: at least {3 * HEARTBEAT_MINUTES} (machines refresh claims every "
-                      f"{HEARTBEAT_MINUTES} min)")
-    if s.seconds_per_step <= 0 or s.gbp_per_hour < 0:
-        errors.append("seconds_per_step must be > 0 and gbp_per_hour >= 0")
-    if s.order not in ORDERS:
-        errors.append(f"order = {s.order!r}: one of {' | '.join(ORDERS)}")
-    if s.deadline_hours < 0 or 0 < s.deadline_hours < 1:
-        errors.append("deadline_hours: 0 (no deadline) or at least 1")
-    if s.budget_gbp < 0:
-        errors.append("budget_gbp: must be >= 0 (0 = no limit)")
-    if any(v < 0 for v in s.instance_prices.values()):
-        errors.append("instance_prices: prices must be >= 0")
+    errors += [msg for bad, msg in [
+        (s.runs_per_machine < 0, "runs_per_machine: must be >= 0 (0 = no limit)"),
+        (s.runs_per_gpu < 1, "runs_per_gpu: must be >= 1"),
+        (s.max_hours < 0, "max_hours: must be >= 0 (0 = no limit)"),
+        (not s.upload_to, "upload_to: say where results go, e.g. \"s3://<bucket>/runs\""),
+        *((v.startswith("s3://") and not v[5:].split("/")[0], f"{key} = {v!r}: no bucket name")
+          for key, v in (("upload_to", s.upload_to), ("data_from", s.data_from))),
+        (s.sync_every_minutes < 0, "sync_every_minutes: must be >= 0 (0 = only when a run ends)"),
+        (s.determinism_check_steps != 0 and s.determinism_check_steps < 30, "determinism_check_steps: 0 (skip) or at least 30"),
+        (s.claim_timeout_minutes < 3 * HEARTBEAT_MINUTES, f"claim_timeout_minutes: at least {3 * HEARTBEAT_MINUTES} "
+                                                          f"(machines refresh claims every {HEARTBEAT_MINUTES} min)"),
+        (s.seconds_per_step <= 0 or s.gbp_per_hour < 0, "seconds_per_step must be > 0 and gbp_per_hour >= 0"),
+        (s.order not in ORDERS, f"order = {s.order!r}: one of {' | '.join(ORDERS)}"),
+        (s.deadline_hours < 0 or 0 < s.deadline_hours < 1, "deadline_hours: 0 (no deadline) or at least 1"),
+        (s.budget_gbp < 0, "budget_gbp: must be >= 0 (0 = no limit)"),
+        (any(v < 0 for v in s.instance_prices.values()), "instance_prices: prices must be >= 0"),
+    ] if bad]
     if errors:
         raise ValueError("invalid batch settings:\n  " + "\n  ".join(errors))
 
@@ -200,26 +174,21 @@ class LocalStore:
         self.root = Path(root)
         self.url = str(self.root)
 
-    def _p(self, key: str) -> Path:
-        return self.root / key
+    def _p(self, key: str, mkdir: bool = False) -> Path:
+        p = self.root / key
+        if mkdir:
+            p.parent.mkdir(parents=True, exist_ok=True)
+        return p
 
     def list(self, prefix: str) -> dict[str, float]:
         """{key: last-modified time} of every file whose key starts with `prefix`."""
         base = self._p(prefix.rsplit("/", 1)[0]) if "/" in prefix else self.root
-        if not base.is_dir():
-            return {}
-        out = {}
-        for f in base.rglob("*"):
-            if f.is_file():
-                k = f.relative_to(self.root).as_posix()
-                if k.startswith(prefix):
-                    out[k] = f.stat().st_mtime
-        return out
+        files = (f for f in base.rglob("*") if f.is_file()) if base.is_dir() else ()
+        return {k: f.stat().st_mtime for f in files if (k := f.relative_to(self.root).as_posix()).startswith(prefix)}
 
     def put_text(self, key: str, text: str, if_absent: bool = False) -> bool:
         """Write `text` at `key`. With if_absent, only if nothing is there yet: returns False otherwise."""
-        p = self._p(key)
-        p.parent.mkdir(parents=True, exist_ok=True)
+        p = self._p(key, mkdir=True)
         if if_absent:
             try:
                 with open(p, "x") as f:
@@ -233,14 +202,11 @@ class LocalStore:
         return True
 
     def put_file(self, key: str, local: Path) -> bool:
-        p = self._p(key)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(local, p)
+        shutil.copyfile(local, self._p(key, mkdir=True))
         return True
 
     def get_text(self, key: str) -> str | None:
-        p = self._p(key)
-        return p.read_text() if p.is_file() else None
+        return self._p(key).read_text() if self._p(key).is_file() else None
 
     def delete(self, key: str) -> None:
         self._p(key).unlink(missing_ok=True)
@@ -301,7 +267,7 @@ class S3Store:
             if "Unknown options" in err and "--if-none-match" in err:
                 raise AwsCliMissing("this AWS CLI is too old for conditional writes (--if-none-match)")
             hint = ""
-            if "credentials" in err.lower() or "expired" in err.lower() or "token" in err.lower():
+            if any(w in err.lower() for w in ("credentials", "expired", "token")):
                 hint = ("\n(no valid AWS credentials: on EC2, attach an IAM role with access to the bucket; "
                         "on a laptop, `aws login --profile <profile>` and pass --profile)")
             elif "AccessDenied" in err or "Forbidden" in err:
@@ -428,20 +394,28 @@ class Candidate:
         return f"{self.sweep}/{self.run_id}"
 
 
+def claims_of(store, candidates: list[Candidate]) -> dict[str, Claim]:
+    """The claim of every candidate, by its key ("sweep/run_id"): one listing per sweep."""
+    by_sweep = {s: read_claims(store, s) for s in dict.fromkeys(c.sweep for c in candidates)}
+    return {c.key: by_sweep[c.sweep].get(c.run_id, Claim()) for c in candidates}
+
+
+def claimable(store, candidates: list[Candidate], timeout_s: float, skip=()) -> list[Candidate]:
+    """The candidates nobody has finished or is training (their claim is missing or stale), in batch order."""
+    now, claims = time.time(), claims_of(store, candidates)
+    return [c for c in candidates if c.key not in skip and claims[c.key].state(now, timeout_s) in ("todo", "stale")]
+
+
 def claim_next(store, candidates: list[Candidate], record: dict, timeout_s: float, skip=(),
                now: float | None = None, fits=None) -> tuple[Candidate, int] | None:
     """Claim the first run, in batch order, that nobody has finished or is training, and for which
     `fits(candidate)` (if given) is true. Returns (run, attempt), or None when there is nothing left.
     Safe against other machines claiming at the same moment."""
     now = time.time() if now is None else now
-    claims = {s: read_claims(store, s) for s in dict.fromkeys(c.sweep for c in candidates)}
+    claims = claims_of(store, candidates)
     for c in candidates:
-        if c.key in skip:
-            continue
-        cl = claims[c.sweep].get(c.run_id, Claim())
-        if cl.state(now, timeout_s) not in ("todo", "stale"):
-            continue
-        if fits is not None and not fits(c):
+        cl = claims[c.key]
+        if c.key in skip or cl.state(now, timeout_s) not in ("todo", "stale") or (fits and not fits(c)):
             continue
         k = cl.attempts + 1
         body = json.dumps({**record, "run": c.key, "attempt": k, "claimed": _iso(now)}, indent=1)
@@ -463,10 +437,9 @@ def release(store, sweeps: list[str], run_ids: list[str], crashed: bool) -> list
     for sweep in sweeps:
         for run_id, c in read_claims(store, sweep).items():
             named = run_id in run_ids or f"{sweep}/{run_id}" in run_ids
-            if not (named or (crashed and "crashed" in c.results)):
+            # a run being trained (or stale: that frees itself) has no result yet, so there is nothing to release
+            if not c.results or not (named or (crashed and "crashed" in c.results)):
                 continue
-            if not c.results:
-                continue  # running or stale: nothing to release (a stale claim frees itself)
             for k in store.list(f"{sweep}/_claims/{run_id}/"):
                 store.delete(k)
             out.append(f"{sweep}/{run_id}")
@@ -500,11 +473,6 @@ def candidates_for(spec: BatchSpec, write: bool = False) -> list[Candidate]:
     return out
 
 
-def _steps(cfg) -> int:
-    n = cfg.schedule.num_steps
-    return min(n, cfg.runtime.max_steps) if cfg.runtime.max_steps > 0 else n
-
-
 def _flops_per_step(cfg) -> float:
     """6 x matmul parameters + attention, times tokens per step: Model.flops_per_token from the config alone
     (this module cannot import torch). Assumes the 8k vocab when model.vocab_size = 0."""
@@ -530,7 +498,7 @@ def relative_step_cost(cfg) -> float:
 def run_hours(cfg, base_step_s: float) -> float:
     """Upper bound on the hours a run takes, if it trains to its last step: steps x the base config's
     seconds per step on this GPU x relative cost, with a safety margin, plus compile, evals and upload."""
-    return _steps(cfg) * base_step_s * relative_step_cost(cfg) * SAFETY / 3600 + RUN_OVERHEAD_H
+    return run_steps(cfg) * base_step_s * relative_step_cost(cfg) * SAFETY / 3600 + RUN_OVERHEAD_H
 
 
 def batch_spend(spec: BatchSpec, store) -> tuple[float, dict[str, float]]:
@@ -566,15 +534,13 @@ def plan(spec: BatchSpec, batch_file: str, store=None) -> str:
     cands = candidates_for(spec)
     if not cands:
         return f"Batch '{spec.name}': no runs (does `only = {spec.only!r}` match any run id?)"
-    steps = {c.key: _steps(c.entry["_cfg"]) for c in cands}
+    steps = {c.key: run_steps(c.entry["_cfg"]) for c in cands}
     states = {}
     store_note = ""
     if store is not None:
         try:
             now = time.time()
-            for s in dict.fromkeys(c.sweep for c in cands):
-                cl = read_claims(store, s)
-                states.update({f"{s}/{r}": c.state(now, spec.claim_timeout_minutes * 60) for r, c in cl.items()})
+            states = {k: cl.state(now, spec.claim_timeout_minutes * 60) for k, cl in claims_of(store, cands).items()}
         except StoreError as e:
             store_note = f"  (could not read {store.url}: {str(e).splitlines()[0]})"
     todo = [c for c in cands if states.get(c.key, "todo") in ("todo", "stale")]
@@ -588,23 +554,17 @@ def plan(spec: BatchSpec, batch_file: str, store=None) -> str:
     if spec.deadline_hours and todo:
         machines = max(machines if spec.runs_per_machine else 0, math.ceil(todo_h / usable_h))
     too_long = [c.key for c in todo if spec.deadline_hours and run_hours(c.entry["_cfg"], sps) > usable_h]
-    by_sweep = {}
-    for c in cands:
-        by_sweep[c.sweep] = by_sweep.get(c.sweep, 0) + 1
+    by_sweep = Counter(c.sweep for c in cands)
     lines = [f"Batch '{spec.name}' ({batch_file})",
              f"  runs:        {len(cands)}  from " + ", ".join(f"{s} ({n})" for s, n in by_sweep.items())
              + (f", only run ids matching {spec.only!r}" if spec.only else ""),
              f"  steps:       {sum(steps.values()):,} in total, {min(steps.values()):,} to {max(steps.values()):,} per run"]
-    if store is not None and not store_note:
-        counts: dict[str, int] = {}
-        for c in cands:
-            st = states.get(c.key, "todo")
-            counts[st] = counts.get(st, 0) + 1
-        lines.append("  in store:    " + ", ".join(f"{n} {s}" for s, n in sorted(counts.items())))
-    elif store_note:
+    if store_note:
         lines.append(store_note)
-    if store is not None and not store_note:
-        lines.append("  " + _spend_line(spec, *batch_spend(spec, store)))
+    elif store is not None:
+        counts = Counter(states.values())
+        lines += ["  in store:    " + ", ".join(f"{n} {s}" for s, n in sorted(counts.items())),
+                  "  " + _spend_line(spec, *batch_spend(spec, store))]
     lines += [
         f"  to do:       {len(todo)} runs, at most about {todo_h:.0f} GPU-hours, at most about £{todo_h * gbp:.0f}"
         f"  (if every run trained to its last step; failing runs stop early. {sps} s/step, £{gbp}/h)",
@@ -648,27 +608,15 @@ def status(spec: BatchSpec, store) -> str:
     cands = candidates_for(spec)
     if not cands:
         return f"Batch '{spec.name}': no runs (does `only = {spec.only!r}` match any run id?)"
-    timeout = spec.claim_timeout_minutes * 60
     order = ["completed", "stopped", "crashed", "paused", "running", "stale", "todo"]
-    rows, crashed, stale = [], [], []
-    for s in dict.fromkeys(c.sweep for c in cands):
-        cl = read_claims(store, s)
-        counts = dict.fromkeys(order, 0)
-        for c in cands:
-            if c.sweep != s:
-                continue
-            st = cl.get(c.run_id, Claim()).state(now, timeout)
-            counts[st] = counts.get(st, 0) + 1
-            if st == "crashed":
-                crashed.append(c.key)
-            elif st == "stale":
-                stale.append(c.key)
-        rows.append((s, sum(counts.values()), counts))
-    w = max(len(r[0]) for r in rows)
+    states = {k: cl.state(now, spec.claim_timeout_minutes * 60) for k, cl in claims_of(store, cands).items()}
+    crashed, stale = ([k for k, st in states.items() if st == want] for want in ("crashed", "stale"))
+    rows = {s: Counter(states[c.key] for c in cands if c.sweep == s) for s in dict.fromkeys(c.sweep for c in cands)}
+    w = max(map(len, rows))
     lines = [f"Batch '{spec.name}' in {store.url}", "",
              "  " + "sweep".ljust(w) + "  total  " + "  ".join(f"{o:>9}" for o in order)]
-    for s, total, counts in rows:
-        lines.append("  " + s.ljust(w) + f"  {total:5d}  " + "  ".join(f"{counts.get(o, 0):9d}" for o in order))
+    for s, counts in rows.items():
+        lines.append("  " + s.ljust(w) + f"  {counts.total():5d}  " + "  ".join(f"{counts[o]:9d}" for o in order))
     lines += ["", _spend_line(spec, *batch_spend(spec, store)), ""]
     summaries = sorted(k for k in store.list(f"_batches/{spec.name}/") if k.endswith("/summary.json"))
     if summaries:
@@ -681,7 +629,7 @@ def status(spec: BatchSpec, store) -> str:
         runs = sm.get("runs", [])
         now_running = [f"{r['run']} (step {r.get('step', '?')}/{r.get('num_steps', '?')})" for r in runs
                        if r.get("state") == "training"]
-        ended = sum(r.get("state") not in ("training",) for r in runs)
+        ended = len(runs) - len(now_running)
         age = (now - datetime.fromisoformat(sm["updated"]).timestamp()) / 60 if sm.get("updated") else float("nan")
         lines.append(f"  {sm.get('machine', k.split('/')[-2])}  {sm.get('instance_type') or ''}  {sm.get('state', '?')}"
                      + (f" ({sm['reason']})" if sm.get("reason") else "")
@@ -778,10 +726,7 @@ class BatchRunner:
         return fits
 
     def _why_nothing_claimed(self, skip, spent: float) -> str:
-        now = time.time()
-        claims = {s: read_claims(self.store, s) for s in dict.fromkeys(c.sweep for c in self.cands)}
-        left = [c for c in self.cands if c.key not in skip
-                and claims[c.sweep].get(c.run_id, Claim()).state(now, self.timeout_s) in ("todo", "stale")]
+        left = claimable(self.store, self.cands, self.timeout_s, skip)
         if not left:
             return "no runs left to claim"
         if self.spec.budget_gbp and any(self.est_hours(c) <= self.hours_left() for c in left):
@@ -817,14 +762,6 @@ class BatchRunner:
         except StoreError as e:
             log(f"warning: could not update the machine summary: {e}")
 
-    def _run_record(self, a: Active) -> dict:
-        for r in self.summary["runs"]:
-            if r["run"] == a.cand.key and r["attempt"] == a.attempt:
-                return r
-        r = {"run": a.cand.key, "attempt": a.attempt}
-        self.summary["runs"].append(r)
-        return r
-
     # --------------------------------------------------------------- the stages
     def run(self) -> dict:
         from instab.common import git_info
@@ -858,7 +795,7 @@ class BatchRunner:
                 for f in ("manifest.jsonl", "spec.toml"):  # so the store says what each sweep contains
                     self.store.put_file(f"{sweep}/{f}", d / f)
             log(f"{len(self.cands)} runs in the batch")
-            left = self.claimable()
+            left = len(claimable(self.store, self.cands, self.timeout_s))
             log(f"{left} of them are free to claim")
             if left:
                 self.fetch_data()
@@ -879,14 +816,6 @@ class BatchRunner:
             self.publish()
         log(f"batch finished on this machine: {self.summary['reason']}")
         return self.summary
-
-    def claimable(self) -> int:
-        """How many runs no machine has finished or is training (checked before the slow setup steps,
-        so a spare machine stops at once)."""
-        now = time.time()
-        claims = {s: read_claims(self.store, s) for s in dict.fromkeys(c.sweep for c in self.cands)}
-        return sum(claims[c.sweep].get(c.run_id, Claim()).state(now, self.timeout_s) in ("todo", "stale")
-                   for c in self.cands)
 
     def fetch_data(self) -> None:
         """Make sure every dataset the runs use is on this machine."""
@@ -1039,12 +968,12 @@ class BatchRunner:
                     cand, attempt = got
                     slot = free.pop(0)
                     proc, resuming = start_run(cand.sweep_dir, cand.entry, slot.split("#")[0])
-                    a = Active(cand, attempt, proc, time.time(), {})
+                    a = Active(cand, attempt, proc, time.time(),
+                               {"run": cand.key, "attempt": attempt, "state": "training", "started": _iso(), "slot": slot})
+                    self.summary["runs"].append(a.record)  # the summary shows the record as it is updated
                     running[slot] = a
                     done_here.add(cand.key)
                     started += 1
-                    a.record = self._run_record(a)
-                    a.record.update(state="training", started=_iso(), slot=slot)
                     log(f"start {cand.key} (attempt {attempt}) on {slot}" + (" (resuming)" if resuming else "")
                         + f"  [run {started}{'/' + str(limit) if limit else ''} on this machine; "
                         + f"at most about {self.est_hours(cand):.1f} h"

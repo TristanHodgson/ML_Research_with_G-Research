@@ -1,14 +1,10 @@
 """
 Checkpoints, retention, state fingerprints and the pre-failure ring buffer.
 
-Convention: the checkpoint "at step s" holds the state *before* training step s runs
-(s optimizer updates have been applied). ckpt_000000.pt is the initial state, so a bf16
-twin of any run can start from identical weights.
-
-A checkpoint holds everything replay needs: model state (including FP8 amax histories,
-which are module buffers), optimizer state, failure-monitor state and loop state. No RNG
-state is needed: batches are a function of the step number (see data.py) and nothing else
-draws random numbers.
+The checkpoint "at step s" holds the state before training step s runs, so ckpt_000000.pt is the initial state and
+a bf16 twin can start from identical weights. It holds model state (including the FP8 amax histories, which are
+buffers), optimizer, failure-monitor and loop state. No RNG state is needed: nothing in training draws from a
+global generator (DECISIONS D14).
 """
 
 from __future__ import annotations
@@ -24,25 +20,18 @@ from instab.common import atomic_torch_save
 CKPT_RE = re.compile(r"ckpt_(\d{6})\.pt$")
 
 
-def ckpt_dir(run_dir: str | Path) -> Path:
-    return Path(run_dir) / "checkpoints"
-
-
 def ckpt_path(run_dir: str | Path, step: int) -> Path:
-    return ckpt_dir(run_dir) / f"ckpt_{step:06d}.pt"
+    return Path(run_dir) / "checkpoints" / f"ckpt_{step:06d}.pt"
 
 
 def list_checkpoints(run_dir: str | Path) -> list[int]:
-    d = ckpt_dir(run_dir)
-    if not d.exists():
-        return []
-    return sorted(int(m.group(1)) for p in d.iterdir() if (m := CKPT_RE.search(p.name)))
+    d = Path(run_dir) / "checkpoints"
+    return sorted(int(m.group(1)) for p in d.iterdir() if (m := CKPT_RE.search(p.name))) if d.exists() else []
 
 
 def nearest_checkpoint(run_dir: str | Path, step: int) -> int:
     """Latest checkpoint at or before `step`."""
-    cands = [s for s in list_checkpoints(run_dir) if s <= step]
-    if not cands:
+    if not (cands := [s for s in list_checkpoints(run_dir) if s <= step]):
         raise FileNotFoundError(f"no checkpoint at or before step {step} in {run_dir}")
     return cands[-1]
 
@@ -63,15 +52,10 @@ def apply_retention(run_dir: str | Path, policy: str, keep_every: int, window: i
     steps = list_checkpoints(run_dir)
     if policy == "all" or not steps:
         return []
-    last = steps[-1]
-    deleted = []
-    for s in steps:
-        keep = s == 0 or s == last or (keep_every > 0 and s % keep_every == 0)
-        if fail_step is not None and fail_step - window <= s <= fail_step:
-            keep = True
-        if not keep:
-            ckpt_path(run_dir, s).unlink()
-            deleted.append(s)
+    deleted = [s for s in steps if not (s in (0, steps[-1]) or (keep_every > 0 and s % keep_every == 0)
+                                        or (fail_step is not None and fail_step - window <= s <= fail_step))]
+    for s in deleted:
+        ckpt_path(run_dir, s).unlink()
     return deleted
 
 
@@ -102,11 +86,6 @@ def fingerprint(state: dict) -> dict[str, str]:
     return {k: tensor_digest(v) for k, v in _tensor_items(state)}
 
 
-def diff_fingerprints(a: dict[str, str], b: dict[str, str]) -> list[str]:
-    keys = sorted(set(a) | set(b))
-    return [k for k in keys if a.get(k) != b.get(k)]
-
-
 # ----------------------------------------------------------------------------
 # Dense states: full tensors, written to dense_XXXXXX.pt by the ring buffer and by replay
 
@@ -117,9 +96,8 @@ def dense_tensors(model, optimizer=None, param_names=None, grads: bool = True) -
         out[f"param/{n}"] = p.detach()
         if grads and p.grad is not None:
             out[f"grad/{n}"] = p.grad.detach()
-    if optimizer is not None:
-        for n, kind, t in optimizer.state_tensors(param_names):
-            out[f"{kind}/{n}"] = t.detach()
+    for n, kind, t in optimizer.state_tensors(param_names) if optimizer is not None else ():
+        out[f"{kind}/{n}"] = t.detach()
     return out
 
 
@@ -175,7 +153,6 @@ class RingBuffer:
         out_dir.mkdir(parents=True, exist_ok=True)
         paths = []
         for slot in sorted((s for s in self.slots if s["step"] is not None), key=lambda s: s["step"]):
-            p = out_dir / f"dense_{slot['step']:06d}.pt"
-            atomic_torch_save({"step": slot["step"], "tensors": slot["bufs"]}, p)
-            paths.append(p)
+            paths.append(out_dir / f"dense_{slot['step']:06d}.pt")
+            atomic_torch_save({"step": slot["step"], "tensors": slot["bufs"]}, paths[-1])
         return paths

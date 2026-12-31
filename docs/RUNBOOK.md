@@ -6,28 +6,116 @@ Commands assume the repo root and an activated venv (`source .venv/bin/activate`
 
 ```bash
 ./setup.sh cpu && source .venv/bin/activate
-python -m pytest -q                   # ~1 min; -m "not slow" skips the sweep-queue test
+python -m pytest -q                   # 1-2 min; -m "not slow" skips the slower end-to-end tests
 ```
 
 Tiny training runs on a laptop, and setup on Windows and macOS: [LOCAL_TRAINING.md](LOCAL_TRAINING.md).
 
-## 2. GPU machine setup
+## 2. First run on an AWS GPU box
 
-First time on an AWS box? The step-by-step walkthrough (bash, tmux, S3 sync) is in the README: [First run on an AWS GPU box](../README.md#first-run-on-an-aws-gpu-box). The GPU needs compute capability ≥ 8.0 (bf16); a T4 or V100 will not run.
+This is the manual, step-by-step way, useful the first time or for a single run. To generate the dataset, use the one command in the README's [section 6](../README.md#6-generate-the-dataset-on-aws-one-command-per-machine) (details in [section 5b](#5b-batches-sweeps-on-many-aws-machines-one-command-each)).
 
-Pick one GPU type and keep it for the whole project ([BUDGET.md](BUDGET.md)).
+Start from a new AWS instance with the NVIDIA driver installed (≥ 570) and a terminal that may be plain `sh`. The GPU must support bf16 (compute capability ≥ 8.0). A T4 or V100 stops at start-up with `bf16 needs an Ampere or newer GPU`. We use **g6.xlarge (NVIDIA L4, 24 GB)**, which also has FP8 hardware, so the `scaled_mm` cross-check runs. Create the instance with a **root volume of about 100 GB**. Training reads the data and writes checkpoints on local disk, so an S3 bucket is only for copying results off.
+
+**0. Switch to bash and check the machine**
 
 ```bash
-git clone <repo> && cd <repo>
-./setup.sh gpu && source .venv/bin/activate   # torch 2.11 + CUDA 12.8 (driver >= 570), `kernels` for FA3 on Hopper
-export INSTAB_DATA_DIR=~/.cache/instab    # prepared datasets (this is the default)
-export INSTAB_RUNS_DIR=$PWD/runs          # run outputs (the default); the commands below use it
-# If the instance has a separate large data disk, point both at it instead.
-python -m pytest -q -m gpu                # scaled_mm vs emulated FP8 cross-check (needs FP8 hardware)
-python -m pytest -q                       # everything else
+bash                      # plain sh has no `source`
+nvidia-smi                # shows the GPU and a driver version >= 570
+python3 --version         # needs >= 3.11; otherwise install python3.12 and use PYTHON=python3.12 below
+df -h ~                   # at least 30 GB free for one run
+aws --version             # the AWS CLI is needed for step 7
 ```
 
-If the image's `python3` is older than 3.11, use `PYTHON=python3.12 ./setup.sh gpu`. `setup.sh` installs torch first, from the PyTorch index that matches the machine. A plain `pip install torch` would fetch PyPI's default CUDA 13 build, which needs a newer driver than most rented GPUs have.
+**1. Work inside tmux**, so a dropped SSH connection doesn't kill the run. Detach with `Ctrl-b d`; reattach with `tmux attach -t instab`.
+
+```bash
+tmux new -s instab bash
+```
+
+**2. Get the code and install** (a few minutes; uses CUDA 12.8 PyTorch)
+
+```bash
+git clone https://github.com/TristanHodgson/ML_Research_with_G-Research.git instab && cd instab
+./setup.sh gpu            # or: PYTHON=python3.12 ./setup.sh gpu
+source .venv/bin/activate
+```
+
+Setup ends with `cuda available: True`. If it says `False`, stop and fix the driver. If the repo is private, `git clone` asks for a GitHub username and a personal access token as the password.
+
+**3. Test the setup** (about 2 minutes)
+
+```bash
+python -m pytest -q -m "not slow"
+python -m pytest -q -m gpu -rs      # on an L4: 2 passed. 2 skipped means the GPU has no FP8 hardware (fine for training)
+```
+
+**4. Prepare the data** (once; 15–30+ min, CPU-bound, so slower on 4 vCPUs)
+
+```bash
+BUCKET=<your-bucket-name>           # your S3 bucket, in the region below
+REGION=eu-west-2
+# If you already uploaded a prepared dataset, skip the preparation:
+#   aws s3 sync s3://$BUCKET/data/climbmix ~/.cache/instab/climbmix --region $REGION
+python scripts/prepare_data.py
+rm -rf ~/.cache/instab/raw          # the downloaded shards; training only needs climbmix/ (about 2 GB)
+aws s3 sync ~/.cache/instab/climbmix s3://$BUCKET/data/climbmix --region $REGION    # keep it for the next box
+```
+
+**5. Check the plan, then train one model**
+
+```bash
+python scripts/train.py --run-id first-base --dry-run     # prints the plan: CUDA, FP8 on, ~50M parameters, 3000 steps
+python scripts/train.py --run-id first-base
+```
+
+This uses [configs/base.toml](../configs/base.toml) unchanged. Add `section.key=value` overrides to change settings; for a run likely to fail, try `optim.lr_scale=4`. Progress goes to the console and `runs/first-base/train.log`. In a second tmux pane (`Ctrl-b %`), `nvidia-smi` shows GPU use. If it is interrupted, `python scripts/train.py --resume runs/first-base` continues from the last checkpoint.
+
+| Problem | Fix |
+| --- | --- |
+| CUDA out of memory | add `data.device_batch_size=16` (same result, less memory) |
+| crash in `torch.compile` or attention | add `runtime.compile=false` and/or `runtime.attn_backend=sdpa_math` |
+| the disk fills up | add `checkpoint.every=500` (does not change the numerics; replay later has to start earlier) |
+
+**6. Label the run and look at it**
+
+```bash
+python analysis/label_runs.py runs/first-base --out datasets/first
+python -c "import pandas as pd; print(pd.read_parquet('datasets/first/runs.parquet').T)"
+```
+
+**7. Copy the results to S3.** The instance needs credentials for the bucket (usually an IAM role). Check with `aws s3 ls s3://$BUCKET --region $REGION`.
+
+```bash
+# Telemetry, config and labels: small, and this is the dataset
+aws s3 sync runs/first-base s3://$BUCKET/runs/first-base --exclude 'checkpoints/*' --exclude 'dense/*' --region $REGION
+aws s3 sync datasets/first s3://$BUCKET/datasets/first --region $REGION
+# Full snapshots (checkpoints, and dense dumps if the run failed): large; for replay and analysis/plot_updates.py
+aws s3 sync runs/first-base s3://$BUCKET/runs/first-base --region $REGION
+```
+
+`sync` skips files that are already uploaded, so it is safe to re-run. To fetch results elsewhere, run the same command with source and destination swapped.
+
+**Analyse a run on your laptop.** `analysis/plot_run.py` downloads a run's telemetry from S3 (no checkpoints) and writes validation loss, amax and the other candidate signals over time to `plots/<run>/`, plus `signals.csv` with one column per signal. `analysis/plot_updates.py` also downloads the run's full snapshots and plots *update coherence*: how directly each weight matrix moved between them. Choose the run in [analysis/settings.toml](../analysis/settings.toml) or on the command line. Laptop setup from scratch (Windows, macOS or Linux): [docs/ANALYSIS.md](ANALYSIS.md).
+
+```bash
+python analysis/plot_run.py --list                 # runs in the bucket
+python analysis/plot_run.py first-base             # or pilot_lr/r007, s3://..., or a local runs/ directory
+python analysis/plot_run.py first-base --steps 1500 2200   # zoom in
+python analysis/plot_updates.py first-base         # downloads its checkpoints (~0.36 GB each)
+```
+
+**8. Stop the instance** once the uploads have finished, so it stops charging. Local disk is lost if you terminate it.
+
+**Before the first sweep: check determinism and measure the cost.** Bitwise replay has not been verified on a GPU yet, and step time has only been measured once (on an A10G: about 2.9 s per step, so 2.5 h for the base run; see [docs/BUDGET.md](BUDGET.md)). This takes a few minutes and has to pass before any sweep:
+
+```bash
+python scripts/check_determinism.py --price-per-hour 0.79      # g6.xlarge; use your instance's £/h
+```
+
+Sweeps need more disk (about 11 GB per run in flight) and should upload to S3 as runs finish; see [section 5b](#5b-batches-sweeps-on-many-aws-machines-one-command-each) and [section 8](#8-syncing-results). Bitwise replay only holds on the same GPU type, so replay a run on the type it was trained on.
+
+**Environment variables.** Prepared datasets go to `$INSTAB_DATA_DIR` (default `~/.cache/instab`) and runs to `$INSTAB_RUNS_DIR` (default `./runs`); the commands below use `$INSTAB_RUNS_DIR`. If the instance has a separate large data disk, point both at it. `setup.sh` installs torch first, from the PyTorch index that matches the machine: a plain `pip install torch` would fetch PyPI's default CUDA 13 build, which needs a newer driver than most rented GPUs have. Any GPU type with bf16 works, and one dataset can mix them, but replay each run on the type it was trained on ([DECISIONS D18](DECISIONS.md)).
 
 ## 3. Data (once per dataset, ~15–30 min, CPU-bound)
 
@@ -52,7 +140,7 @@ If it fails, narrow it down, one change at a time:
 1. `runtime.attn_backend=sdpa_math`. FA3 / flash backward can be non-deterministic.
 2. `runtime.compile=false`. Inductor autotuning can pick different kernels between processes.
 3. `fp8.pow2_scales=true` (the default). Non-pow2 scales use TF32 GEMMs.
-4. Check that `CUBLAS_WORKSPACE_CONFIG=:4096:8` is set *before* torch initialises CUDA. `scripts/train.py` sets it at the top.
+4. Check that `CUBLAS_WORKSPACE_CONFIG=:4096:8` is set *before* torch initialises CUDA. Importing `instab` sets it (`instab/__init__.py`), so code that uses CUDA before importing `instab` must set it itself.
 
 If run-to-run passes but replay fails, the replayed state differs from the recorded one. Two causes so far:
 
@@ -156,7 +244,7 @@ This retrains from the nearest checkpoint ≤ start and checks every step agains
 
 ## 8. Syncing results
 
-Telemetry is small and is the dataset; checkpoints are large and only make replay cheaper. `BUCKET` and `REGION` are set as in the README's [AWS walkthrough](../README.md#first-run-on-an-aws-gpu-box).
+Telemetry is small and is the dataset; checkpoints are large and only make replay cheaper. `BUCKET` and `REGION` are set as in [section 2](#2-first-run-on-an-aws-gpu-box), step 4.
 
 ```bash
 aws s3 sync $INSTAB_RUNS_DIR s3://$BUCKET/runs --exclude '*/checkpoints/*' --exclude '*/dense/*' --region $REGION   # often
@@ -175,5 +263,5 @@ Before shutting a rented box down: `sweep status` should show nothing `running`,
 | `checkpoint was produced by a different trajectory config` on resume | The config changed in a way that affects numerics. Start a new run instead. |
 | `checkpoint was trained on different data` | `data.dataset` now points at a different prepared dataset than the run started with. |
 | `no prepared dataset at ...` | Run `scripts/prepare_data.py` for that name, or check `INSTAB_DATA_DIR` (`prepare_data.py --list`). |
-| Many `torch._dynamo` recompiles | Expected once per FP8 layer shape; the limit is raised to 64 in `configure_compile`. |
+| Many `torch._dynamo` recompiles | Expected once per FP8 layer shape; the limit is raised to 64 in `instab/common.py:set_compile`. |
 | Replay mismatches only on a different machine | Expected. Replay needs the same GPU type and software stack (`env.json`). |

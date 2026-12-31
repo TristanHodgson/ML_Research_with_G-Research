@@ -14,24 +14,20 @@ If this fails on GPU, try runtime.attn_backend=sdpa_math, then runtime.compile=f
 non-deterministic component (see docs/RUNBOOK.md).
 """
 
-import os
+import argparse
+import json
+import shutil
+import sys
+import time
 
-os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+import numpy as np
 
-import argparse  # noqa: E402
-import json  # noqa: E402
-import shutil  # noqa: E402
-import sys  # noqa: E402
-import time  # noqa: E402
-
-import numpy as np  # noqa: E402
-
-from instab.checkpoint import list_checkpoints, load_checkpoint  # noqa: E402
-from instab.common import REPO_ROOT, runs_root, setup_logging  # noqa: E402
-from instab.config import load_config  # noqa: E402
-from instab.replay import compare_state, replay  # noqa: E402
-from instab.telemetry import load_scalars  # noqa: E402
-from instab.trainer import Trainer  # noqa: E402
+from instab.checkpoint import list_checkpoints, load_checkpoint
+from instab.common import REPO_ROOT, runs_root, setup_logging
+from instab.config import load_config
+from instab.replay import compare_state, replay
+from instab.telemetry import load_scalars
+from instab.trainer import Trainer
 
 
 def main():
@@ -49,8 +45,7 @@ def main():
     full_steps = base.schedule.num_steps
     stamp = time.strftime("%Y%m%d-%H%M%S")
     root = runs_root(base.runs_dir) / f"_determinism_{stamp}"
-    dirs = {}
-    times = {}
+    dirs, times = {}, {}
     for name in ("A", "B"):
         cfg = load_config(args.config, args.overrides + [
             f"runtime.max_steps={args.steps}", f"checkpoint.every={args.ckpt_every}", "checkpoint.retention='all'",
@@ -62,20 +57,14 @@ def main():
 
     report = {"config": args.config, "overrides": args.overrides, "steps": args.steps}
     sa, sb = load_scalars(dirs["A"]), load_scalars(dirs["B"])
-    cols = ["loss", "grad_norm", "update_norm", "param_norm"]
-    same = all(np.array_equal(sa[c].to_numpy(), sb[c].to_numpy(), equal_nan=True) for c in cols)
-    first_diff = None
-    if not same:
-        diff = np.zeros(len(sa), dtype=bool)
-        for c in cols:
-            diff |= ~((sa[c].to_numpy() == sb[c].to_numpy()) | (np.isnan(sa[c]) & np.isnan(sb[c])).to_numpy())
-        first_diff = int(sa.index[np.argmax(diff)])
-    last = list_checkpoints(dirs["A"])[-1]
-    state_diff = compare_state(load_checkpoint(dirs["A"], last), load_checkpoint(dirs["B"], last))
-    report["run_to_run"] = {"scalars_identical": same, "first_differing_step": first_diff,
-                            "final_state_mismatches": state_diff[:20], "ok": same and not state_diff}
-
+    a, b = (s[["loss", "grad_norm", "update_norm", "param_norm"]].to_numpy() for s in (sa, sb))
+    diff = ~((a == b) | (np.isnan(a) & np.isnan(b))).all(axis=1)
     ckpts = list_checkpoints(dirs["A"])
+    state_diff = compare_state(load_checkpoint(dirs["A"], ckpts[-1]), load_checkpoint(dirs["B"], ckpts[-1]))
+    report["run_to_run"] = {"scalars_identical": not diff.any(),
+                            "first_differing_step": int(sa.index[np.argmax(diff)]) if diff.any() else None,
+                            "final_state_mismatches": state_diff[:20], "ok": not diff.any() and not state_diff}
+
     start = ckpts[1] if len(ckpts) > 2 else ckpts[0]
     t0 = time.time()
     res = replay(dirs["A"], start, args.steps, keep_outputs=False)

@@ -62,7 +62,7 @@ instance_prices = { "g6.xlarge" = 0.79, "g6.2xlarge" = 0.95, "g5.xlarge" = 0.98 
 # a local folder (relative to the repo) to rehearse on a laptop (configs/batches/tiny_cpu.toml).
 upload_to = "s3://research-edge-t05-data-157970769766/runs"
 
-# Where prepared datasets are: <data_from>/<dataset>/ (README step 4 uploads them there). A dataset that
+# Where prepared datasets are: <data_from>/<dataset>/ (RUNBOOK.md section 2, step 4, uploads them there). A dataset that
 # is missing is prepared by the first machine that needs it and uploaded for the others. "" = the machine
 # must already have it.
 data_from = "s3://research-edge-t05-data-157970769766/data"

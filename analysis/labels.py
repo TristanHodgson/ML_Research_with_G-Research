@@ -1,29 +1,10 @@
 """
 Offline labelling of runs: did a run fail, how, when, and where did it start.
 
-Labels are a pure function of a run's logged statistics (stats/*.parquet), status.json and
-config.json, so the definitions can be changed and every run relabelled without retraining
-(analysis/label_runs.py). The online FailureMonitor only decides when to stop a run.
-
-Per run (a RunLabels, written to labels.json):
-
-  outcome        healthy | nan_inf | diverged | unrecovered_spike | crashed | incomplete
-  failure_mode   how it failed:
-                   sudden_nan            NaN/Inf with no loss spike or divergence before it
-                   spike_then_nan        a loss spike that never recovered, then NaN/Inf
-                   divergence_then_nan   sustained loss divergence, then NaN/Inf
-                   divergence            sustained divergence without NaN/Inf
-                   unrecovered_spike     a spike after which loss stays elevated, no NaN/divergence
-  t_fail         onset step of the failure episode (earliest spike/divergence/NaN step of the episode)
-  t_nan, t_div   first non-finite step; onset of the final sustained divergence
-  events         every loss spike (recovered or not), divergence and NaN event
-  nan            for NaN/Inf: the first non-finite tensor in execution order, and its phase
-  mechanisms     heuristic scores over the window before t_fail (attention-logit growth, output-logit
-                 growth, FP8 saturation/underflow, update/grad spikes, weight growth, activation
-                 outliers, attention-entropy collapse); each with the tensor/layer where it is largest
-  first_anomalies  the earliest tensors whose statistics left their trailing range before t_fail
-
-`experiment.family`/`severity` are copied in as `family`/`severity` for analysis only.
+Labels are a pure function of a run's logged statistics (stats/*.parquet), status.json and config.json, so the
+definitions can change and every run be relabelled without retraining (analysis/label_runs.py). The online
+FailureMonitor only decides when to stop a run. The fields of RunLabels (written to labels.json) and the
+definitions are documented in docs/DATASET.md#labels-labelsjson-one-per-run.
 """
 
 from __future__ import annotations
@@ -188,19 +169,14 @@ _PHASE = {"act_in": "forward", "w_q": "forward", "resid": "forward", "attn": "fo
 def locate_nan(scal: pd.DataFrame, tens: pd.DataFrame | None) -> dict | None:
     nf = ~np.isfinite(scal["loss"].to_numpy()) | (scal["nonfinite_grads"].to_numpy() > 0) | (
         scal["nonfinite_params"].to_numpy() > 0)
-    t_scal = int(scal.index[np.argmax(nf)]) if nf.any() else None
-    t_tens = None
-    first = None
-    if tens is not None and len(tens):
-        bad = tens[tens["nonfinite"] > 0]
-        if len(bad):
-            t_tens = int(bad["step"].min())
-    cands = [t for t in (t_scal, t_tens) if t is not None]
+    bad = tens[tens["nonfinite"] > 0] if tens is not None else None
+    cands = ([int(scal.index[np.argmax(nf)])] if nf.any() else []) + (
+        [int(bad["step"].min())] if bad is not None and len(bad) else [])
     if not cands:
         return None
-    t = min(cands)
-    if tens is not None:
-        rows = tens[(tens["step"] == t) & (tens["nonfinite"] > 0)].sort_values("idx")
+    t, first = min(cands), None
+    if bad is not None:
+        rows = bad[bad["step"] == t].sort_values("idx")
         if len(rows):
             r = rows.iloc[0]
             first = {"name": str(r["name"]), "kind": str(r["kind"]), "layer": int(r["layer"]),

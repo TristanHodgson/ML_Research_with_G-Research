@@ -10,17 +10,13 @@ analysis/snapshots.py finds them. Each is ~0.7 GB with gradients and optimizer s
 --params-only. Exit code 1 if verification finds any mismatch.
 """
 
-import os
+import argparse
+import json
+import sys
+from pathlib import Path
 
-os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
-
-import argparse  # noqa: E402
-import json  # noqa: E402
-import sys  # noqa: E402
-from pathlib import Path  # noqa: E402
-
-from instab.common import setup_logging  # noqa: E402
-from instab.replay import dense_dump_hook, replay  # noqa: E402
+from instab.common import setup_logging
+from instab.replay import dense_dump_hook, replay
 
 
 def main():

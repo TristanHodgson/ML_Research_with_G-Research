@@ -45,7 +45,7 @@ Training, in `instab/`:
 | `replay.py` | Re-run `[start, end)` from the nearest checkpoint, verify against the record, attach hooks. |
 | `sweep.py` | Expand a sweep spec into configs, run them as a restart-safe subprocess queue. |
 | `batch.py` | One machine's share of a batch: claim runs in S3 (conditional writes), train them, upload each run, report progress. Driven by `scripts/aws_batch.sh` (D16). |
-| `common.py` | Paths, logging, determinism switches, environment capture, atomic writes. |
+| `common.py` | Paths, logging, determinism switches, the compile switch shared by the FP8 quantiser and the optimizer (`set_compile`, `maybe_compiled`), environment capture, atomic writes. |
 
 Analysis, in `analysis/` (details in [ANALYSIS.md](ANALYSIS.md#11-writing-your-own-analysis)):
 

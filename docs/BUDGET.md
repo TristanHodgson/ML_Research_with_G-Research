@@ -37,9 +37,9 @@ FLOPs per run ≈ 226M × 393M ≈ **8.9 × 10¹⁶**. The model is small, emula
 | A100 80GB | 0.8–1.3 | 200–400 |
 | RTX 4090 24GB (community clouds) | 0.3–0.5 | 150–400 (may need `data.device_batch_size=16`) |
 | A10G 24GB (AWS g5.xlarge) | ≈ 0.8–1.0 | **40–50 (measured, one run at a time)** |
-| L4 24GB (AWS g6.xlarge, used in the README's walkthrough) | ≈ 0.8 | not measured yet |
+| L4 24GB (AWS g6.xlarge, used in RUNBOOK.md's walkthrough) | ≈ 0.8 | not measured yet |
 
-Emulated FP8 runs on any recent GPU, including the A100 (see [DECISIONS.md](DECISIONS.md)). Only the `scaled_mm` cross-check needs FP8 hardware (Ada/Hopper/Blackwell). **Pick the GPU type by measured £ per run, then keep it for the whole project.** Bitwise replay only holds on the same GPU type and software stack.
+Emulated FP8 runs on any recent GPU, including the A100 (see [DECISIONS.md](DECISIONS.md)). Only the `scaled_mm` cross-check needs FP8 hardware (Ada/Hopper/Blackwell). **Prefer the GPU type with the lower measured £ per run.** Mixing types in one dataset is fine (DECISIONS D18), but bitwise replay only holds on the GPU type and software stack a run was trained on.
 
 ### Suggested split of £1000
 
@@ -85,6 +85,6 @@ For 600 runs with about 40% failing, expect **about 1.5–2 TB** of checkpoints 
 
 - Size local disk for (runs in flight × 11 GB) + data + the runs not yet synced: at least 200 GB for 4 runs at once.
 - Batches (`scripts/aws_batch.sh`) upload each run with its snapshots as soon as it ends and then delete the local snapshots, so a machine needs only about 30 GB free whatever `runs_per_machine` is.
-- Sync `runs/` to S3 as runs finish (`aws s3 sync runs s3://$BUCKET/runs --exclude '*/checkpoints/*' --exclude '*/dense/*'` for the cheap copy; checkpoints separately, as in the README).
+- Sync `runs/` to S3 as runs finish (`aws s3 sync runs s3://$BUCKET/runs --exclude '*/checkpoints/*' --exclude '*/dense/*'` for the cheap copy; checkpoints separately, as in RUNBOOK.md section 8).
 - If storage gets tight, set `checkpoint.keep_every = 0` for the main sweep. That keeps only step 0, the last checkpoint and the pre-failure window, so a healthy run takes 0.5 GB. The cost is a longer replay (from step 0) when dense data is needed outside the window.
 - Never delete `stats/`, `config.json`, `status.json` or `events.jsonl`.

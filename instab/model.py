@@ -1,18 +1,9 @@
 """
-GPT model, ported from nanoChat's nanochat/gpt.py (pinned commit: see docs/UPSTREAM.md).
+GPT model, ported from nanoChat's gpt.py (pinned commit and changes: docs/UPSTREAM.md; explained in docs/MODEL.md).
 
-Kept from nanoChat: rotary embeddings, QK-norm, untied embeddings, relu^2 MLP, parameter-free
-RMSNorm, no biases, value embeddings (ResFormer), smear gate, backout, per-layer residual/x0
-scalars, logit softcap, fp32 master weights with bf16 compute.
-
-Added for this project:
-  * switches for the stabilisers and architecture used by the failure families
-    (qk_norm, logit_softcap, mlp = relu2|swiglu|gelu, value_embeds, smear, backout, z-loss)
-  * initialisation knobs (init_scale, embed/lm_head std, zero-init projections)
-  * telemetry taps: residual stream after each block, attention logits/entropy, output logits
-  * device-independent initialisation from an explicit seed (init on CPU, then move)
-
-Removed: KV-cache inference, generation, FLOP/bandwidth helpers.
+Added for this project: switches for the stabilisers and architecture the failure families need, initialisation
+knobs, telemetry taps (residual stream, attention logits, output logits) and device-independent initialisation from
+an explicit seed. Removed: KV-cache inference and generation.
 """
 
 from __future__ import annotations

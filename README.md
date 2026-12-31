@@ -2,6 +2,8 @@
 
 Research project on predicting numerical instability when training ML models in low precision. Supervised and sponsored by G-Research, hosted at Oxford Edge.
 
+**This README is the starting point.** It says what the project is, how to run every part of it, and where each part lives, with links to the detailed docs and to the code, so you can drill down on anything you don't understand.
+
 ## Project Plan
 
 We want to develop a way of predicting numerical instability when training Machine Learning Models (specifically LLMs) in low precision.
@@ -15,21 +17,39 @@ We want to develop a way of predicting numerical instability when training Machi
 
 The detailed plan is in [PLAN.md](PLAN.md).
 
-## Using the code
+## Start here
 
-The code trains small nanoChat language models (about 50M parameters) in FP8 and records everything needed for step 1:
+| I want to... | Read | Then look at |
+| --- | --- | --- |
+| understand the research and its goals | [PLAN.md](PLAN.md) | [docs/DECISIONS.md](docs/DECISIONS.md): where and why we differ from the plan |
+| understand the model we train | [docs/MODEL.md](docs/MODEL.md), [docs/model.svg](docs/model.svg) | [instab/model.py](instab/model.py), [instab/fp8.py](instab/fp8.py) |
+| understand how the code fits together | [How the code fits together](#how-the-code-fits-together) below, then [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | [instab/trainer.py](instab/trainer.py) (the training loop) |
+| train a model, or change a setting | [Run it](#run-it), step 3 | [configs/base.toml](configs/base.toml): every setting, explained |
+| try things on a laptop (no GPU) | [docs/LOCAL_TRAINING.md](docs/LOCAL_TRAINING.md) | [configs/tiny_cpu.toml](configs/tiny_cpu.toml) |
+| generate the dataset on AWS | [Run it](#run-it), step 6, then [docs/RUNBOOK.md](docs/RUNBOOK.md#5b-batches-sweeps-on-many-aws-machines-one-command-each) | [configs/batches/dataset.toml](configs/batches/dataset.toml), [configs/sweeps/dataset.toml](configs/sweeps/dataset.toml) |
+| look at runs, plot or label them | [docs/ANALYSIS.md](docs/ANALYSIS.md) (laptop setup from scratch included) | [analysis/](analysis/) |
+| know what a run writes, and how labels are defined | [docs/DATASET.md](docs/DATASET.md) | [analysis/labels.py](analysis/labels.py) |
+| build a classifier without leaking the answer | [docs/DATASET.md#leakage-rules](docs/DATASET.md#leakage-rules) | [analysis/dataset.py](analysis/dataset.py) (`load_stats`) |
+| know what things cost | [docs/BUDGET.md](docs/BUDGET.md) | `python scripts/batch.py plan configs/batches/dataset.toml --offline` |
+| fix something that went wrong | [docs/RUNBOOK.md#troubleshooting](docs/RUNBOOK.md#troubleshooting) | the run's `train.log` and `events.jsonl` |
 
-- per-step statistics of every tensor, in Parquet files;
-- checkpoints that replay bit-for-bit;
-- after the fact, a label saying whether the run failed, how and when.
+## Run it
 
-It has two halves, and work on the analysis never needs changes to the training half.
+The code trains small nanoChat language models (about 50M parameters) in FP8 and records everything needed for step 1 of the plan: per-step statistics of every tensor (Parquet), checkpoints that replay bit for bit, and, after the fact, a label saying whether the run failed, how and when.
 
-| Folder | What it is for |
-| --- | --- |
-| `instab/`, `scripts/`, `configs/` | **Training**: the model, FP8, telemetry, checkpoints, sweeps (needs a GPU for real runs) |
-| `analysis/` | **Looking at runs**: labels, the dataset tables, plots, metrics from full snapshots (a laptop is enough; [docs/ANALYSIS.md](docs/ANALYSIS.md)) |
-| `tests/`, `docs/` | Tests for both halves; documentation (table at the end) |
+The whole workflow at a glance. Each step is explained below, and links to the doc that covers it in depth:
+
+| Step | Command | Where | In depth |
+| --- | --- | --- | --- |
+| 1. Install | `./setup.sh cpu` (or `gpu`) | any machine | [setup.sh](setup.sh) |
+| 2. Get data | `python scripts/prepare_data.py` | once per dataset | [RUNBOOK §3](docs/RUNBOOK.md#3-data-once-per-dataset-1530-min-cpu-bound), [scripts/prepare_data.py](scripts/prepare_data.py) |
+| 3. Train one model | `python scripts/train.py --run-id my-run` | GPU (laptop: tiny models) | [configs/base.toml](configs/base.toml), [RUNBOOK §2](docs/RUNBOOK.md#2-first-run-on-an-aws-gpu-box) (first run on AWS, step by step) |
+| 4. Look at it | `python analysis/plot_run.py runs/my-run` | laptop | [docs/ANALYSIS.md](docs/ANALYSIS.md) |
+| 5. Many runs on one machine | `python scripts/sweep.py run ...` | GPU | [RUNBOOK §5](docs/RUNBOOK.md#5-sweeps) |
+| 6. The dataset, on many AWS machines | `scripts/aws_batch.sh configs/batches/dataset.toml` | each AWS machine | [RUNBOOK §5b](docs/RUNBOOK.md#5b-batches-sweeps-on-many-aws-machines-one-command-each) |
+| 7. Label runs, build the tables | `python analysis/label_runs.py RUNS --out datasets/x` | laptop | [docs/DATASET.md](docs/DATASET.md) |
+
+Before the first sweep on a new GPU type, `python scripts/check_determinism.py` checks that replay is exact and measures the cost ([RUNBOOK §4](docs/RUNBOOK.md#4-pilot-is-it-deterministic-and-what-does-a-run-cost); batch machines run it themselves).
 
 ### 1. Install (once per machine)
 
@@ -39,7 +59,7 @@ You need Python ≥ 3.11 and nothing else.
 ./setup.sh cpu          # laptop: creates .venv with CPU-only PyTorch
 ./setup.sh gpu          # GPU machine: PyTorch for CUDA 12.8 instead
 source .venv/bin/activate
-python -m pytest -q     # optional: ~1 minute of tests
+python -m pytest -q     # optional: 1-2 minutes of tests
 ```
 
 `setup.sh` is just `python -m venv` plus `pip install`. It installs PyTorch from the right index for the machine, then this package.
@@ -231,109 +251,17 @@ To change a setting for one machine, add it to the command (`... dataset.toml de
 - **Shutdown behaviour.** *Stop* (the EC2 default) keeps the disk, which is charged until you terminate the instance. *Terminate* deletes everything. Every run is in S3 before the machine shuts down, so *Terminate* is fine once a first machine has worked. `status` reports any upload that failed.
 - If the repository is private, `git clone` asks for a GitHub username and a personal access token. That happens before anything is detached.
 
-### First run on an AWS GPU box
+### One run by hand on a GPU machine
 
-This is the manual, step-by-step way, useful the first time or for a single run. To generate the dataset, use the one command in [section 6](#6-generate-the-dataset-on-aws-one-command-per-machine).
-
-Start from a new AWS instance with the NVIDIA driver installed (≥ 570) and a terminal that may be plain `sh`. The GPU must support bf16 (compute capability ≥ 8.0). A T4 or V100 stops at start-up with `bf16 needs an Ampere or newer GPU`. We use **g6.xlarge (NVIDIA L4, 24 GB)**, which also has FP8 hardware, so the `scaled_mm` cross-check runs. Create the instance with a **root volume of about 100 GB**. Training reads the data and writes checkpoints on local disk, so an S3 bucket is only for copying results off.
-
-**0. Switch to bash and check the machine**
+The batch above is how the dataset is made. To train a single run on an AWS machine yourself (useful the first time), follow the step-by-step walkthrough in [RUNBOOK §2](docs/RUNBOOK.md#2-first-run-on-an-aws-gpu-box): bash and tmux, install, test, prepare the data, train, label, copy the results to S3, stop the instance. In short:
 
 ```bash
-bash                      # plain sh has no `source`
-nvidia-smi                # shows the GPU and a driver version >= 570
-python3 --version         # needs >= 3.11; otherwise install python3.12 and use PYTHON=python3.12 below
-df -h ~                   # at least 30 GB free for one run
-aws --version             # the AWS CLI is needed for step 7
+./setup.sh gpu && source .venv/bin/activate
+python -m pytest -q -m "not slow"                      # about 2 minutes
+python scripts/prepare_data.py                         # or download a prepared copy from s3://<bucket>/data/
+python scripts/train.py --run-id first-base --dry-run  # check the plan, then drop --dry-run
+aws s3 sync runs/first-base s3://<bucket>/runs/first-base
 ```
-
-**1. Work inside tmux**, so a dropped SSH connection doesn't kill the run. Detach with `Ctrl-b d`; reattach with `tmux attach -t instab`.
-
-```bash
-tmux new -s instab bash
-```
-
-**2. Get the code and install** (a few minutes; uses CUDA 12.8 PyTorch)
-
-```bash
-git clone https://github.com/TristanHodgson/ML_Research_with_G-Research.git instab && cd instab
-./setup.sh gpu            # or: PYTHON=python3.12 ./setup.sh gpu
-source .venv/bin/activate
-```
-
-Setup ends with `cuda available: True`. If it says `False`, stop and fix the driver. If the repo is private, `git clone` asks for a GitHub username and a personal access token as the password.
-
-**3. Test the setup** (about 2 minutes)
-
-```bash
-python -m pytest -q -m "not slow"
-python -m pytest -q -m gpu -rs      # on an L4: 2 passed. 2 skipped means the GPU has no FP8 hardware (fine for training)
-```
-
-**4. Prepare the data** (once; 15–30+ min, CPU-bound, so slower on 4 vCPUs)
-
-```bash
-BUCKET=<your-bucket-name>           # your S3 bucket, in the region below
-REGION=eu-west-2
-# If you already uploaded a prepared dataset, skip the preparation:
-#   aws s3 sync s3://$BUCKET/data/climbmix ~/.cache/instab/climbmix --region $REGION
-python scripts/prepare_data.py
-rm -rf ~/.cache/instab/raw          # the downloaded shards; training only needs climbmix/ (about 2 GB)
-aws s3 sync ~/.cache/instab/climbmix s3://$BUCKET/data/climbmix --region $REGION    # keep it for the next box
-```
-
-**5. Check the plan, then train one model**
-
-```bash
-python scripts/train.py --run-id first-base --dry-run     # prints the plan: CUDA, FP8 on, ~50M parameters, 3000 steps
-python scripts/train.py --run-id first-base
-```
-
-This uses [configs/base.toml](configs/base.toml) unchanged. Add `section.key=value` overrides to change settings; for a run likely to fail, try `optim.lr_scale=4`. Progress goes to the console and `runs/first-base/train.log`. In a second tmux pane (`Ctrl-b %`), `nvidia-smi` shows GPU use. If it is interrupted, `python scripts/train.py --resume runs/first-base` continues from the last checkpoint.
-
-| Problem | Fix |
-| --- | --- |
-| CUDA out of memory | add `data.device_batch_size=16` (same result, less memory) |
-| crash in `torch.compile` or attention | add `runtime.compile=false` and/or `runtime.attn_backend=sdpa_math` |
-| the disk fills up | add `checkpoint.every=500` (does not change the numerics; replay later has to start earlier) |
-
-**6. Label the run and look at it**
-
-```bash
-python analysis/label_runs.py runs/first-base --out datasets/first
-python -c "import pandas as pd; print(pd.read_parquet('datasets/first/runs.parquet').T)"
-```
-
-**7. Copy the results to S3.** The instance needs credentials for the bucket (usually an IAM role). Check with `aws s3 ls s3://$BUCKET --region $REGION`.
-
-```bash
-# Telemetry, config and labels: small, and this is the dataset
-aws s3 sync runs/first-base s3://$BUCKET/runs/first-base --exclude 'checkpoints/*' --exclude 'dense/*' --region $REGION
-aws s3 sync datasets/first s3://$BUCKET/datasets/first --region $REGION
-# Full snapshots (checkpoints, and dense dumps if the run failed): large; for replay and analysis/plot_updates.py
-aws s3 sync runs/first-base s3://$BUCKET/runs/first-base --region $REGION
-```
-
-`sync` skips files that are already uploaded, so it is safe to re-run. To fetch results elsewhere, run the same command with source and destination swapped.
-
-**Analyse a run on your laptop.** `analysis/plot_run.py` downloads a run's telemetry from S3 (no checkpoints) and writes validation loss, amax and the other candidate signals over time to `plots/<run>/`, plus `signals.csv` with one column per signal. `analysis/plot_updates.py` also downloads the run's full snapshots and plots *update coherence*: how directly each weight matrix moved between them. Choose the run in [analysis/settings.toml](analysis/settings.toml) or on the command line. Laptop setup from scratch (Windows, macOS or Linux): [docs/ANALYSIS.md](docs/ANALYSIS.md).
-
-```bash
-python analysis/plot_run.py --list                 # runs in the bucket
-python analysis/plot_run.py first-base             # or pilot_lr/r007, s3://..., or a local runs/ directory
-python analysis/plot_run.py first-base --steps 1500 2200   # zoom in
-python analysis/plot_updates.py first-base         # downloads its checkpoints (~0.36 GB each)
-```
-
-**8. Stop the instance** once the uploads have finished, so it stops charging. Local disk is lost if you terminate it.
-
-**Before the first sweep: check determinism and measure the cost.** Bitwise replay has not been verified on a GPU yet, and step time has only been measured once (on an A10G: about 2.9 s per step, so 2.5 h for the base run; see [docs/BUDGET.md](docs/BUDGET.md)). This takes a few minutes and has to pass before any sweep:
-
-```bash
-python scripts/check_determinism.py --price-per-hour 0.79      # g6.xlarge; use your instance's £/h
-```
-
-Sweeps need more disk (about 11 GB per run in flight) and should upload to S3 as runs finish; see [docs/RUNBOOK.md](docs/RUNBOOK.md). Bitwise replay only holds on the same GPU type, so replay a run on the type it was trained on.
 
 ### Try everything on a laptop first
 
@@ -345,16 +273,56 @@ python scripts/train.py --config configs/tiny_cpu.toml --run-id hello       # ~3
 python analysis/label_runs.py runs/hello --out datasets/hello
 ```
 
+## How the code fits together
+
+Two halves meet only at the **run directory** ([layout](docs/DATASET.md#run-directory)): training writes it, analysis only reads it, so work on the analysis never needs changes to training. The design rules (a run is a pure function of its config, telemetry never changes numerics, labels are computed offline) are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#design-principles).
+
+```text
+configs/*.toml ─► instab/config.py ─► instab/trainer.py ─┬─► runs/<run>/stats/*.parquet   per-step telemetry (the dataset)
+                                        │                ├─► runs/<run>/checkpoints/*.pt  for resume and bitwise replay
+  data.py: batch(step) ─────────────────┤                └─► runs/<run>/status.json, events.jsonl, train.log
+  model.py + fp8.py + optim.py ─────────┘                              │
+  sweep.py / batch.py: many runs, many machines                        ▼
+                                              analysis/: labels.json, runs.parquet, plots, snapshot metrics
+```
+
+**Training library** ([instab/](instab/); one module per concern, more in [ARCHITECTURE.md](docs/ARCHITECTURE.md#modules)):
+
+| File | What it does |
+| --- | --- |
+| [config.py](instab/config.py) | The settings: dataclasses, TOML files with `inherit`, `section.key=value` overrides, allowed values (`ALLOWED`), `trajectory_hash` |
+| [trainer.py](instab/trainer.py) | The training loop: schedules, one host sync per step, online stop conditions, resume, hooks, `Trainer.plan()` |
+| [model.py](instab/model.py) | nanoChat GPT with switches for the failure families and telemetry taps ([MODEL.md](docs/MODEL.md)) |
+| [fp8.py](instab/fp8.py) | Emulated (or hardware) FP8 linear layers; telemetry from inside the quantiser ([ARCHITECTURE.md#fp8](docs/ARCHITECTURE.md#fp8)) |
+| [optim.py](instab/optim.py) | nanoChat's Muon + AdamW, single GPU |
+| [attention.py](instab/attention.py) | Attention backends (FA3, SDPA) and attention-logit statistics |
+| [data.py](instab/data.py) | Memory-mapped tokens; `batch(step, micro)` is a pure function of the step; data shocks; synthetic data |
+| [telemetry.py](instab/telemetry.py) | The per-tensor statistics (`STAT_COLS`), the collector and the Parquet writer/reader |
+| [checkpoint.py](instab/checkpoint.py) | Checkpoints, retention, fingerprints, the pre-failure ring buffer |
+| [replay.py](instab/replay.py) | Re-run any window from a checkpoint, check it bit for bit, attach hooks, dump full tensors |
+| [sweep.py](instab/sweep.py) | Expand a sweep spec into run configs; a restart-safe queue for one machine |
+| [batch.py](instab/batch.py) | Many AWS machines: claim runs in S3, train, upload, report progress and spend ([DECISIONS D16](docs/DECISIONS.md)) |
+| [common.py](instab/common.py), [tokenizer.py](instab/tokenizer.py) | Paths, devices, determinism, environment capture; the BPE tokenizer |
+
+**Command-line tools** ([scripts/](scripts/); each one's `--help` repeats its docstring): [train.py](scripts/train.py) (one run), [prepare_data.py](scripts/prepare_data.py) (datasets), [sweep.py](scripts/sweep.py) (many runs on one machine), [batch.py](scripts/batch.py) and [aws_batch.sh](scripts/aws_batch.sh) (many machines), [check_determinism.py](scripts/check_determinism.py), [replay.py](scripts/replay.py), [make_synthetic_data.py](scripts/make_synthetic_data.py).
+
+**Settings** ([configs/](configs/)): [base.toml](configs/base.toml) lists every training setting; [example.toml](configs/example.toml) is one to copy; [sweeps/](configs/sweeps/) say which runs exist (start with [pilot_lr.toml](configs/sweeps/pilot_lr.toml), a short example); [batches/](configs/batches/) say which machines train them ([dataset.toml](configs/batches/dataset.toml) explains every batch setting).
+
+**Analysis** ([analysis/](analysis/); laptop only, details in [ANALYSIS.md](docs/ANALYSIS.md#11-writing-your-own-analysis)): [labels.py](analysis/labels.py) (did a run fail, how, when), [dataset.py](analysis/dataset.py) (the run-level tables), [snapshots.py](analysis/snapshots.py) (metrics from full weight snapshots), [common.py](analysis/common.py) and [settings.toml](analysis/settings.toml) (S3 access, figure helpers), and the tools [label_runs.py](analysis/label_runs.py), [plot_run.py](analysis/plot_run.py), [plot_updates.py](analysis/plot_updates.py).
+
+**Tests** ([tests/](tests/)): `python -m pytest -q` (1-2 minutes on a CPU). [test_train_replay.py](tests/test_train_replay.py) holds the invariants: bitwise replay, resume equals uninterrupted, telemetry does not change numerics.
+
 ## Documentation
 
 | Doc | What it covers |
 | --- | --- |
+| [PLAN.md](PLAN.md) | The research plan: goals, research questions, phases (written by the project lead; updates marked) |
 | [configs/base.toml](configs/base.toml) | Every training setting, explained |
 | [configs/batches/dataset.toml](configs/batches/dataset.toml) | The whole dataset, and every batch setting (many runs on AWS machines, one command each), explained |
 | [docs/MODEL.md](docs/MODEL.md) | The model explained from scratch, with a diagram showing where every recorded tensor sits |
 | [docs/ANALYSIS.md](docs/ANALYSIS.md) | Laptop setup from scratch (Windows, macOS, Linux; AWS sign-in) and the analysis tools: fetching, plotting and labelling runs, metrics from full snapshots |
 | [docs/LOCAL_TRAINING.md](docs/LOCAL_TRAINING.md) | Tiny training runs and the tests on a laptop |
-| [docs/RUNBOOK.md](docs/RUNBOOK.md) | Setting up a GPU machine, the pilot, sweeps, batches on AWS, troubleshooting |
+| [docs/RUNBOOK.md](docs/RUNBOOK.md) | The first run on an AWS GPU box step by step, data, the determinism check, sweeps, batches on AWS, replay, syncing, troubleshooting |
 | [docs/DATASET.md](docs/DATASET.md) | What a run writes, the label definitions, how not to leak the answer into features |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | How the code fits together |
 | [docs/BUDGET.md](docs/BUDGET.md) | Compute and storage estimates against the £1000 budget |

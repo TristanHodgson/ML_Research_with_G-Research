@@ -4,7 +4,7 @@ This guide sets up a laptop to look at the runs we train on AWS: fetching them f
 
 All the analysis code is in the `analysis/` folder. Nothing there changes how a model trains, so working on it never needs changes to the training code (`instab/`, `scripts/`, `configs/`); [step 11](#11-writing-your-own-analysis) shows how it fits together.
 
-Training is covered elsewhere: tiny test runs on a laptop in [LOCAL_TRAINING.md](LOCAL_TRAINING.md), and the real runs on an AWS GPU machine in the README and [RUNBOOK.md](RUNBOOK.md).
+Training is covered elsewhere: tiny test runs on a laptop in [LOCAL_TRAINING.md](LOCAL_TRAINING.md), and the real runs on an AWS GPU machine in the [README](../README.md#6-generate-the-dataset-on-aws-one-command-per-machine) and [RUNBOOK.md](RUNBOOK.md).
 
 | Step | What | Time |
 | --- | --- | --- |
@@ -153,7 +153,7 @@ aws sts get-caller-identity --profile research-edge
 aws s3 ls s3://research-edge-t05-data-157970769766/ --profile research-edge
 ```
 
-The first prints your user (its `Arn` ends with your username). The second lists your team's bucket, or prints nothing if it's still empty. An error means a problem: see [Troubleshooting](#11-troubleshooting).
+The first prints your user (its `Arn` ends with your username). The second lists your team's bucket, or prints nothing if it's still empty. An error means a problem: see [Troubleshooting](#13-troubleshooting).
 
 ## 6. Get the code and install it
 
@@ -295,7 +295,7 @@ What it looks like before a real failure is still an open question. On tiny CPU 
 
 ```bash
 python scripts/replay.py runs/first-base --start 1500 --end 1600 --dump-dense --params-only   # ~0.16 GB per step
-aws s3 sync runs/first-base s3://$BUCKET/runs/first-base --region $REGION                      # as in the README
+aws s3 sync runs/first-base s3://$BUCKET/runs/first-base --region $REGION                      # as in RUNBOOK.md section 2
 ```
 
 Then, on the laptop, `python analysis/plot_updates.py first-base --steps 1500 1600` gives 10-step intervals. `--min-steps` (default 10) merges snapshots closer together than that, because over a single step coherence is 1 by definition.

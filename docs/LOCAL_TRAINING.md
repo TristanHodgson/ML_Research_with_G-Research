@@ -1,6 +1,6 @@
 # Training and testing on your laptop
 
-A laptop can't train the real models (about 50M parameters on ClimbMix, which needs an AWS GPU machine: see the README's "First run on an AWS GPU box" and [RUNBOOK.md](RUNBOOK.md)). It can train **tiny models on a synthetic dataset** in seconds. Use them to check that a code or config change works before paying for GPU time, and to run the tests.
+A laptop can't train the real models (about 50M parameters on ClimbMix, which needs an AWS GPU machine: see [RUNBOOK.md](RUNBOOK.md#2-first-run-on-an-aws-gpu-box)). It can train **tiny models on a synthetic dataset** in seconds. Use them to check that a code or config change works before paying for GPU time, and to run the tests.
 
 Works on Windows, macOS (Apple silicon) and Linux.
 

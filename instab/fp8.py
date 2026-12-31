@@ -1,34 +1,13 @@
 """
-FP8 linear layers with configurable scaling recipes and built-in telemetry.
+FP8 linear layers with configurable scaling recipes and built-in telemetry (derived from nanoChat's fp8.py;
+recipes and backends in docs/ARCHITECTURE.md#fp8, why we emulate in DECISIONS D1 and D13).
 
-Derived from nanoChat's nanochat/fp8.py (tensorwise dynamic scaling only), extended with
-the recipes needed for failure family B:
+The `emulated` backend really rounds values to the FP8 grid (bitwise equal to a torch.float8_* cast), then
+multiplies the dequantised values in bf16 (pow2 scales) or fp32/TF32, accumulating in fp32. `scaled_mm` runs the
+hardware GEMM (Ada/Hopper/Blackwell; tensor or row scales). Every quantisation of a forward input, weight or
+backward gradient can record a telemetry.STAT_COLS vector computed in the same pass.
 
-  scaling      current (scale from this tensor's amax) | delayed (scale from an amax history, TE-style)
-  granularity  tensor | row | block (block_size elements along the contraction dim, MX-style)
-  formats      E4M3 / E5M2, separately for the forward (activations, weights) and backward (gradients)
-  pow2_scales  round scales down to powers of two
-  margin       extra headroom: scale = fp8_max / (amax * 2**margin)
-
-Backends
---------
-emulated (default): values are really rounded to FP8 (round-to-nearest-even onto the FP8 grid,
-with saturation and subnormals, bitwise equal to a torch.float8_* cast), then dequantised and
-multiplied with a bf16 GEMM (pow2 scales) or fp32/TF32 GEMM (other scales), both accumulating in
-fp32. Dequantised FP8 values are exactly representable in bf16/TF32, so this matches a hardware
-FP8 GEMM with fp32 accumulation up to summation order. It supports every recipe and runs on any
-device, including CPU for tests.
-
-scaled_mm: torch._scaled_mm on FP8 hardware (Ada/Hopper/Blackwell), tensor or row scaling.
-Use it to cross-check the emulation on the target GPU (tests/test_fp8.py::test_scaled_mm_matches_emulated).
-
-Every quantisation of a forward input, weight or backward gradient can record a stat
-vector (see telemetry.STAT_COLS) computed in the same fused pass: amax, scale, the
-fraction saturating at the FP8 max, the fraction underflowing to zero, the relative
-quantisation error, RMS, kurtosis and channel outlier ratio.
-
-GEMM layout used throughout: mm_nt(A, B) = A @ B.T with both operands quantised along
-their last (contraction) dimension:
+GEMM layout: mm_nt(A, B) = A @ B.T with both operands quantised along their last (contraction) dimension:
   forward      Y  = mm_nt(X,   W)       X [M,K], W [N,K]
   grad input   dX = mm_nt(G,   W.T)     G [M,N], W.T [K,N]
   grad weight  dW = mm_nt(G.T, X.T)     G.T [N,M], X.T [K,M]
@@ -45,6 +24,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from instab.common import maybe_compiled
 from instab.config import FP8Config
 from instab.telemetry import act_stats, stat_vector
 
@@ -60,15 +40,6 @@ def saturation_threshold(fp8_dtype: torch.dtype) -> float:
     fmax = torch.finfo(fp8_dtype).max
     ulp = 2.0 ** (math.floor(math.log2(fmax)) - _MANTISSA_BITS[fp8_dtype])
     return fmax + ulp / 2
-
-_COMPILE = False
-_compiled_cache: dict = {}
-
-
-def set_compile(enabled: bool) -> None:
-    """Compile the quantiser with torch.compile (fuses ~30 elementwise/reduction ops into a few kernels)."""
-    global _COMPILE
-    _COMPILE = enabled
 
 
 def round_to_fp8_grid(x: torch.Tensor, fp8_dtype: torch.dtype) -> torch.Tensor:
@@ -86,11 +57,6 @@ def round_to_fp8_grid(x: torch.Tensor, fp8_dtype: torch.dtype) -> torch.Tensor:
     ulp = ((e - m + 127) << 23).view(torch.float32)
     inv_ulp = ((127 - (e - m)) << 23).view(torch.float32)
     return torch.round(x * inv_ulp) * ulp                              # torch.round rounds half to even
-
-
-def fp8_cast_in_graph(device: torch.device) -> bool:
-    """Whether compiled code may cast to FP8 dtypes on this device (Triton needs sm_89+ for E4M3)."""
-    return device.type != "cuda" or torch.cuda.get_device_capability(device) >= (8, 9)
 
 
 def _quantize_impl(x: torch.Tensor, fp8_dtype: torch.dtype, granularity: str, block: int, pow2: bool, margin: int,
@@ -150,13 +116,9 @@ def _quantize_impl(x: torch.Tensor, fp8_dtype: torch.dtype, granularity: str, bl
 
 def quantize(x, fp8_dtype, granularity="tensor", block=32, pow2=True, margin=0, hist=None, seen=None,
              amax_mode="max", mm_dtype=torch.bfloat16, want_stats=False):
-    fn = _quantize_impl
-    cast_q = True
-    if _COMPILE and x.is_cuda:
-        fn = _compiled_cache.get("q")
-        if fn is None:
-            fn = _compiled_cache["q"] = torch.compile(_quantize_impl, dynamic=False, fullgraph=True)
-        cast_q = fp8_cast_in_graph(x.device)
+    fn = maybe_compiled(_quantize_impl, x.is_cuda)  # fuses ~30 elementwise/reduction ops into a few kernels
+    # Compiled code can only cast to FP8 dtypes on sm_89+ (Triton has no E4M3 casts below that).
+    cast_q = fn is _quantize_impl or torch.cuda.get_device_capability(x.device) >= (8, 9)
     q, inv, deq, stats = fn(x.contiguous(), fp8_dtype, granularity, block, pow2, margin, hist, seen, amax_mode,
                             mm_dtype, want_stats, cast_q)
     if not cast_q:
@@ -221,7 +183,7 @@ class FP8Linear(nn.Linear):
                     "grad": FP8_DTYPES[cfg.bwd_format]}
         self.mm_dtype = torch.bfloat16 if cfg.pow2_scales else torch.float32
         if cfg.scaling == "delayed":
-            for role in ("input", "weight", "grad"):
+            for role in ROLE_KIND:
                 self.register_buffer(f"amax_hist_{role}", torch.zeros(cfg.amax_history_len, device=device))
                 self.register_buffer(f"amax_seen_{role}", torch.zeros((), device=device))
 
@@ -261,31 +223,23 @@ class FP8Linear(nn.Linear):
         out = _FP8LinearFn.apply(x.reshape(-1, shape[-1]), self.weight, self)
         return out.reshape(*shape[:-1], out.shape[-1])
 
-    def extra_repr(self) -> str:
-        c = self.cfg
-        return (f"{self.in_features}, {self.out_features}, {c.backend}, {c.fwd_format}/{c.bwd_format}, "
-                f"{c.scaling}, {c.granularity}")
-
 
 def convert_to_fp8(model: nn.Module, cfg: FP8Config) -> list[str]:
     """Swap matching nn.Linear modules for FP8Linear in place. Returns the converted module names."""
     converted = []
+
+    def matches(name, patterns):
+        return any(fnmatch.fnmatchcase(name, p) for p in patterns)
     for name, mod in list(model.named_modules()):
-        if not isinstance(mod, nn.Linear) or isinstance(mod, FP8Linear):
+        if not isinstance(mod, nn.Linear) or not matches(name, cfg.include) or matches(name, cfg.exclude):
             continue
-        if not any(fnmatch.fnmatchcase(name, p) for p in cfg.include):
-            continue
-        if any(fnmatch.fnmatchcase(name, p) for p in cfg.exclude):
-            continue
-        if mod.in_features % 16 or mod.out_features % 16:
-            raise ValueError(f"{name}: FP8 GEMMs need dims divisible by 16, got {mod.in_features}x{mod.out_features}")
-        if cfg.granularity == "block":
-            for d in (mod.in_features, mod.out_features):
-                if d % cfg.block_size:
-                    raise ValueError(f"{name}: dim {d} not divisible by fp8.block_size={cfg.block_size}")
+        for d in (mod.in_features, mod.out_features):
+            if d % 16:
+                raise ValueError(f"{name}: FP8 GEMMs need dims divisible by 16, got {mod.in_features}x{mod.out_features}")
+            if cfg.granularity == "block" and d % cfg.block_size:
+                raise ValueError(f"{name}: dim {d} not divisible by fp8.block_size={cfg.block_size}")
         parent_name, _, attr = name.rpartition(".")
-        parent = model.get_submodule(parent_name) if parent_name else model
-        setattr(parent, attr, FP8Linear.from_linear(mod, cfg, name))
+        setattr(model.get_submodule(parent_name), attr, FP8Linear.from_linear(mod, cfg, name))
         converted.append(name)
     return converted
 

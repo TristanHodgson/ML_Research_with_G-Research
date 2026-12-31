@@ -37,13 +37,8 @@ def parser(doc: str) -> argparse.ArgumentParser:
     ap.add_argument("run", nargs="?", help="run id under the bucket prefix, s3:// path or local run dir")
     ap.add_argument("--config", default=str(SETTINGS), help="settings file (default: analysis/settings.toml)")
     ap.add_argument("--list", action="store_true", help="list the runs in the bucket and exit")
-    ap.add_argument("--bucket")
-    ap.add_argument("--prefix")
-    ap.add_argument("--profile")
-    ap.add_argument("--region")
-    ap.add_argument("--cache-dir")
-    ap.add_argument("--out-dir")
-    ap.add_argument("--format")
+    for flag in ("--bucket", "--prefix", "--profile", "--region", "--cache-dir", "--out-dir", "--format"):
+        ap.add_argument(flag)
     ap.add_argument("--dpi", type=int, help="resolution of png output (default 200)")
     ap.add_argument("--steps", nargs=2, type=int, metavar=("START", "END"), help="only this step range")
     ap.add_argument("--no-sync", action="store_true", help="use the cached copy, don't contact S3")
@@ -58,17 +53,14 @@ def load_settings(args: argparse.Namespace) -> dict:
     path = Path(args.config)
     if path.exists():
         from_file = tomllib.loads(path.read_text(encoding="utf-8"))
-        unknown = set(from_file) - set(s)
-        if unknown:
+        if unknown := set(from_file) - set(s):
             raise SystemExit(f"{path}: unknown settings {sorted(unknown)}; known: {sorted(s)}")
         s.update(from_file)
     elif args.config != str(SETTINGS):
         raise SystemExit(f"settings file not found: {path}")
-    for k in ("run", "bucket", "prefix", "profile", "region", "cache_dir", "out_dir", "format", "dpi", "steps"):
-        if getattr(args, k) is not None:
-            s[k] = getattr(args, k)
-    if args.no_events:
-        s["mark_events"] = False
+    s.update({k: v for k in ("run", "bucket", "prefix", "profile", "region", "cache_dir", "out_dir", "format", "dpi",
+                             "steps") if (v := getattr(args, k)) is not None})
+    s["mark_events"] = s["mark_events"] and not args.no_events
     s["list"], s["no_sync"], s["show"] = args.list, args.no_sync, args.show
     s["bucket"] = s["bucket"] or os.environ.get("RESEARCH_EDGE_BUCKET", "")
     s["prefix"] = s["prefix"].strip("/")
@@ -106,8 +98,7 @@ def aws(s: dict, *args: str) -> str:
         cmd += ["--profile", s["profile"]]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
-        err = r.stderr.strip()
-        hint = ""
+        err, hint = r.stderr.strip(), ""
         if any(w in err for w in ("expired", "Unable to locate credentials", "login", "SSO", "Token")):
             hint = f"\nYour AWS login has probably expired: run `aws login --profile {s['profile'] or 'default'}`."
         elif "AccessDenied" in err:
@@ -124,12 +115,8 @@ def _need_bucket(s: dict) -> None:
 
 def _ls(s: dict, url: str) -> list[tuple[str, int, str]]:
     """(last modified, size in bytes, key) of every object under an s3:// prefix."""
-    out = []
-    for line in aws(s, "s3", "ls", url, "--recursive").splitlines():
-        parts = line.split(maxsplit=3)
-        if len(parts) == 4:
-            out.append((f"{parts[0]} {parts[1]}", int(parts[2]), parts[3]))
-    return out
+    rows = (line.split(maxsplit=3) for line in aws(s, "s3", "ls", url, "--recursive").splitlines())
+    return [(f"{p[0]} {p[1]}", int(p[2]), p[3]) for p in rows if len(p) == 4]
 
 
 def list_runs(s: dict) -> None:

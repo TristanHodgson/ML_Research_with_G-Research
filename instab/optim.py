@@ -17,24 +17,8 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
+from instab.common import maybe_compiled
 from instab.config import OptimConfig
-
-_COMPILE = False
-_compiled: dict = {}
-
-
-def set_compile(enabled: bool) -> None:
-    global _COMPILE
-    _COMPILE = enabled
-
-
-def _maybe_compiled(fn, on_cuda: bool):
-    if not (_COMPILE and on_cuda):
-        return fn
-    c = _compiled.get(fn.__name__)
-    if c is None:
-        c = _compiled[fn.__name__] = torch.compile(fn, dynamic=False, fullgraph=True)
-    return c
 
 
 def adamw_step_fused(p: Tensor, grad: Tensor, exp_avg: Tensor, exp_avg_sq: Tensor, step_t: Tensor, lr_t: Tensor,
@@ -112,19 +96,13 @@ class MuonAdamW(torch.optim.Optimizer):
     def __init__(self, param_groups: list[dict]):
         super().__init__(param_groups, defaults={})
         # 0-D CPU tensors so that changing hyperparameters never triggers recompilation
-        z = lambda: torch.tensor(0.0, dtype=torch.float32, device="cpu")  # noqa: E731
-        self._a_step, self._a_lr, self._a_b1, self._a_b2, self._a_eps, self._a_wd = (z() for _ in range(6))
-        self._m_mom, self._m_lr, self._m_wd, self._m_b2 = (z() for _ in range(4))
+        self._adam_hp = [torch.tensor(0.0, dtype=torch.float32, device="cpu") for _ in range(6)]
+        self._muon_hp = [torch.tensor(0.0, dtype=torch.float32, device="cpu") for _ in range(4)]
 
     @torch.no_grad()
     def step(self):
         for group in self.param_groups:
-            if group["kind"] == "adamw":
-                self._adamw(group)
-            elif group["kind"] == "muon":
-                self._muon(group)
-            else:
-                raise ValueError(f"unknown optimizer kind {group['kind']}")
+            {"adamw": self._adamw, "muon": self._muon}[group["kind"]](group)
 
     def _adamw(self, group):
         for p in group["params"]:
@@ -136,35 +114,29 @@ class MuonAdamW(torch.optim.Optimizer):
                 state["exp_avg"] = torch.zeros_like(p)
                 state["exp_avg_sq"] = torch.zeros_like(p)
             state["step"] += 1
-            self._a_step.fill_(state["step"])
-            self._a_lr.fill_(group["lr"])
-            self._a_b1.fill_(group["betas"][0])
-            self._a_b2.fill_(group["betas"][1])
-            self._a_eps.fill_(group["eps"])
-            self._a_wd.fill_(group["weight_decay"])
-            fn = _maybe_compiled(adamw_step_fused, p.is_cuda)
-            fn(p, p.grad, state["exp_avg"], state["exp_avg_sq"], self._a_step, self._a_lr, self._a_b1, self._a_b2,
-               self._a_eps, self._a_wd)
+            for t, v in zip(self._adam_hp, (state["step"], group["lr"], *group["betas"], group["eps"],
+                                            group["weight_decay"])):
+                t.fill_(v)
+            fn = maybe_compiled(adamw_step_fused, p.is_cuda)
+            fn(p, p.grad, state["exp_avg"], state["exp_avg_sq"], *self._adam_hp)
 
     def _muon(self, group):
         params = group["params"]
         p0 = params[0]
-        shape = p0.shape
-        state = self.state[p0]
-        if "momentum_buffer" not in state:
-            state["momentum_buffer"] = torch.zeros(len(params), *shape, dtype=p0.dtype, device=p0.device)
-            sshape = (len(params), shape[-2], 1) if shape[-2] >= shape[-1] else (len(params), 1, shape[-1])
-            state["second_momentum_buffer"] = torch.zeros(sshape, dtype=p0.dtype, device=p0.device)
+        shape, state = p0.shape, self.state[p0]
         red_dim = -1 if shape[-2] >= shape[-1] else -2
+        if "momentum_buffer" not in state:
+            state["momentum_buffer"] = p0.new_zeros(len(params), *shape)
+            state["second_momentum_buffer"] = state["momentum_buffer"].new_zeros(
+                (len(params), shape[-2], 1) if red_dim == -1 else (len(params), 1, shape[-1]))
         grads = torch.stack([p.grad for p in params])
         stacked = torch.stack(params)
-        self._m_mom.fill_(group["momentum"])
-        self._m_b2.fill_(group["beta2"])
-        self._m_lr.fill_(group["lr"] * max(1.0, shape[-2] / shape[-1]) ** 0.5)
-        self._m_wd.fill_(group["weight_decay"])
-        fn = _maybe_compiled(muon_step_fused, p0.is_cuda)
-        fn(grads, stacked, state["momentum_buffer"], state["second_momentum_buffer"], self._m_mom, self._m_lr,
-           self._m_wd, self._m_b2, group["ns_steps"], red_dim)
+        lr = group["lr"] * max(1.0, shape[-2] / shape[-1]) ** 0.5
+        for t, v in zip(self._muon_hp, (group["momentum"], lr, group["weight_decay"], group["beta2"])):
+            t.fill_(v)
+        fn = maybe_compiled(muon_step_fused, p0.is_cuda)
+        fn(grads, stacked, state["momentum_buffer"], state["second_momentum_buffer"], *self._muon_hp,
+           group["ns_steps"], red_dim)
         torch._foreach_copy_(params, list(stacked.unbind(0)))
 
     def state_tensors(self, names: dict[Tensor, str]) -> list[tuple[str, str, Tensor]]:
@@ -173,18 +145,13 @@ class MuonAdamW(torch.optim.Optimizer):
         AdamW: exp_avg / exp_avg_sq. Muon: momentum buffer / factored second moment (one row/col vector)."""
         out = []
         for group in self.param_groups:
-            if group["kind"] == "adamw":
-                for p in group["params"]:
-                    st = self.state.get(p)
-                    if st:
-                        out.append((names[p], "opt_m", st["exp_avg"]))
-                        out.append((names[p], "opt_v", st["exp_avg_sq"]))
-            else:
-                st = self.state.get(group["params"][0])
-                if st and "momentum_buffer" in st:
-                    for i, p in enumerate(group["params"]):
-                        out.append((names[p], "opt_m", st["momentum_buffer"][i]))
-                        out.append((names[p], "opt_v", st["second_momentum_buffer"][i]))
+            muon = group["kind"] == "muon"
+            for i, p in enumerate(group["params"]):
+                st = self.state.get(group["params"][0] if muon else p)
+                if st:
+                    m, v = ((st["momentum_buffer"][i], st["second_momentum_buffer"][i]) if muon
+                            else (st["exp_avg"], st["exp_avg_sq"]))
+                    out += [(names[p], "opt_m", m), (names[p], "opt_v", v)]
         return out
 
 
@@ -195,9 +162,8 @@ def setup_optimizer(model, ocfg: OptimConfig) -> MuonAdamW:
     s = ocfg.lr_scale
 
     def adam(params, lr, betas, wd):
-        b1 = ocfg.adam_beta1 if ocfg.adam_beta1 > 0 else betas[0]
-        b2 = ocfg.adam_beta2 if ocfg.adam_beta2 > 0 else betas[1]
-        return dict(kind="adamw", params=params, lr=lr * s, betas=(b1, b2), eps=ocfg.adam_eps, weight_decay=wd)
+        betas = tuple(o if o > 0 else d for o, d in zip((ocfg.adam_beta1, ocfg.adam_beta2), betas))  # 0 = per-group value
+        return dict(kind="adamw", params=params, lr=lr * s, betas=betas, eps=ocfg.adam_eps, weight_decay=wd)
 
     matrix_params = list(model.transformer.h.parameters())
     groups = [
@@ -220,8 +186,7 @@ def setup_optimizer(model, ocfg: OptimConfig) -> MuonAdamW:
                                weight_decay=ocfg.weight_decay))
     else:
         groups.append(adam(matrix_params, ocfg.adamw_matrix_lr, (0.9, 0.95), ocfg.adamw_matrix_wd))
-    n_grouped = sum(len(g["params"]) for g in groups)
-    assert n_grouped == len(named), "every parameter must be in exactly one optimizer group"
+    assert sum(len(g["params"]) for g in groups) == len(named), "every parameter must be in exactly one optimizer group"
     opt = MuonAdamW(groups)
     for g in opt.param_groups:
         g["initial_lr"] = g["lr"]

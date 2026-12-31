@@ -1,18 +1,10 @@
 """
-Assemble the labelled dataset from run directories.
+Assemble the labelled dataset from run directories: build_dataset(roots, out) labels every run and writes
+runs.parquet (one row per run; config flattened into `cfg.*`), events.parquet and mechanisms.parquet
+(docs/DATASET.md). Per-step statistics stay in each run directory; load_stats() reads them.
 
-    build_dataset([runs/pilot_lr, runs/sweep_main], out="dataset/")
-
-writes
-    runs.parquet        one row per run: labels + run metadata; config flattened into `cfg.*` columns
-    events.parquet      one row per labelled event (loss spikes, divergence, NaN)
-    mechanisms.parquet  one row per (failed run, mechanism score)
-
-Per-step statistics stay in each run directory (stats/*.parquet); `run_dir` in runs.parquet points
-to them, and load_stats() reads them.
-
-Leakage guard: `cfg.*`, `family`, `severity` and `gpu` columns describe how and where a run was trained.
-They are for analysis, stratification and held-out splits only, never predictor features (docs/DATASET.md).
+`cfg.*`, `family`, `severity` and `gpu` describe how and where a run was trained: for analysis and splits only,
+never features (docs/DATASET.md#leakage-rules).
 """
 
 from __future__ import annotations

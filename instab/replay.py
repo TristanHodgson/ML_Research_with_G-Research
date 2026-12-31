@@ -1,24 +1,12 @@
 """
-Replay a recorded run from a checkpoint.
-
-Because a run is a deterministic function of (code, config, data), replaying from the
-checkpoint at or before step `start` reproduces every tensor of every later step. Uses:
-
-  * verify determinism: replayed losses/grad norms must equal the logged ones exactly, and the
-    state at each later checkpoint must match the stored checkpoint bit for bit;
-  * compute new features after the fact: pass hooks that look at the model during replay;
-  * dense dumps: save full state (params, grads, optimizer) at every step of a window.
+Replay a recorded run from a checkpoint. A run is a deterministic function of (code, config, data), so replaying
+from the checkpoint at or before `start` reproduces every later step. Uses: verify determinism (scalars, tensor
+stats and later checkpoints must match bit for bit), compute new features after the fact with hooks, and dense
+dumps of any window.
 
 Hooks are callables hook(trainer, phase, **kw) with phase one of
   step_start(step) | micro_start(step, micro, x, y) | before_optimizer(step) | after_optimizer(step)
-Gradients are available in before_optimizer and after_optimizer (zeroed right after).
-
-Example: capture the input of every MLP at steps 950..999
-    acts = {}
-    def hook(tr, phase, step=None, **kw):
-        if phase == "step_start":
-            ...register forward hooks on tr.model..., store into acts[step]
-    replay(run_dir, 950, 1000, hooks=[hook])
+Gradients are available in before_optimizer and after_optimizer (zeroed right after). dense_dump_hook is an example.
 """
 
 from __future__ import annotations
@@ -31,8 +19,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from instab.checkpoint import (dense_tensors, diff_fingerprints, fingerprint, list_checkpoints, load_checkpoint,
-                               nearest_checkpoint)
+from instab.checkpoint import dense_tensors, fingerprint, list_checkpoints, load_checkpoint, nearest_checkpoint
 from instab.common import atomic_torch_save
 from instab.config import config_from_json
 from instab.telemetry import STAT_COLS, load_scalars, load_tensor_stats
@@ -89,7 +76,7 @@ def replay(run_dir: str | Path, start: int, end: int, hooks=(), verify: bool = T
     run_dir = Path(run_dir)
     tr = make_trainer(run_dir, device, telemetry)
     s0 = nearest_checkpoint(run_dir, start)
-    tr.load_checkpoint(s0, run_dir)
+    tr.load_state_dict(load_checkpoint(run_dir, s0))
     tr.hooks = list(hooks)
     res = ReplayResult(start_checkpoint=s0)
     logged = load_scalars(run_dir) if verify else None
@@ -139,9 +126,8 @@ def _compare_tensor_stats(tr: Trainer, out: StepOutput, logged) -> tuple[int, in
 
 def compare_state(live: dict, stored: dict) -> list[str]:
     """Keys whose tensors differ bitwise between two trainer state dicts (model + optimizer)."""
-    a = fingerprint({"model": live["model"], "optimizer": live["optimizer"]["state"]})
-    b = fingerprint({"model": stored["model"], "optimizer": stored["optimizer"]["state"]})
-    return diff_fingerprints(a, b)
+    a, b = (fingerprint({"model": d["model"], "optimizer": d["optimizer"]["state"]}) for d in (live, stored))
+    return [k for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)]
 
 
 @torch.no_grad()

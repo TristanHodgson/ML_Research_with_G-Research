@@ -1,23 +1,12 @@
 """
-Run configuration.
+Run configuration: a tree of dataclasses that round-trips through JSON exactly (config.json in every run directory).
 
-A run is fully described by a `RunConfig` (plus the code commit and the prepared
-data, both recorded in env.json). Everything is a plain dataclass so it
-round-trips through JSON exactly; the resolved config is written to every run
-directory as config.json and is what replay and twin runs read back.
+Config files are TOML (`inherit = "base.toml"` for a parent); CLI overrides use dotted keys, e.g.
+`optim.lr_scale=4`. Unknown keys are an error, so a typo can't silently do nothing. configs/base.toml lists every
+setting with an explanation and must match the defaults below (tests/test_config.py).
 
-Config files are TOML. CLI overrides use dotted keys, e.g.
-    python scripts/train.py optim.lr_scale=4 fp8.scaling=delayed schedule.train_tokens=100M
-
-configs/base.toml lists every setting with an explanation; it must match the defaults below
-(tests/test_config.py checks this).
-
-Unknown keys are an error (a typo in a sweep would otherwise silently produce
-a run with default settings).
-
-IMPORTANT: `experiment` holds the failure family and severity of a run. It is
-metadata for analysis and held-out splits only. It must never be used as a
-predictor input; see docs/DATASET.md.
+`experiment` holds a run's failure family and severity: metadata for analysis only, never a predictor input
+(docs/DATASET.md#leakage-rules).
 """
 
 from __future__ import annotations
@@ -28,7 +17,6 @@ import dataclasses
 import hashlib
 import json
 import tomllib
-import types
 import typing
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -230,8 +218,17 @@ NON_TRAJECTORY_KEYS = {"run_id", "runs_dir", "telemetry", "experiment", "checkpo
 # ----------------------------------------------------------------------------
 # dict <-> dataclass
 
+def run_steps(cfg: RunConfig) -> int:
+    """The steps a run trains if nothing stops it: num_steps, or fewer with runtime.max_steps."""
+    n, m = cfg.schedule.num_steps, cfg.runtime.max_steps
+    return min(n, m) if m > 0 else n
+
+
 def to_dict(cfg) -> dict:
     return dataclasses.asdict(cfg)
+
+
+_BOOLS = {"true": True, "1": True, "yes": True, "false": False, "0": False, "no": False}
 
 
 def _coerce(value: Any, tp: Any, key: str) -> Any:
@@ -240,35 +237,21 @@ def _coerce(value: Any, tp: Any, key: str) -> Any:
         if not isinstance(value, dict):
             raise TypeError(f"{key}: expected a table, got {value!r}")
         return from_dict(tp, value, prefix=key + ".")
-    if origin in (list, tuple):
-        (inner,) = typing.get_args(tp)[:1] or (Any,)
-        if not isinstance(value, (list, tuple)):
-            value = [value]
-        return [_coerce(v, inner, key) for v in value]
+    if origin is list:
+        (inner,) = typing.get_args(tp)
+        return [_coerce(v, inner, key) for v in (value if isinstance(value, (list, tuple)) else [value])]
     if origin is dict:
         _, vt = typing.get_args(tp)
         return {str(k): _coerce(v, vt, key) for k, v in dict(value).items()}
-    if origin in (typing.Union, types.UnionType):
-        return value
-    if tp is bool:
-        if isinstance(value, str):
-            if value.lower() in ("true", "1", "yes"):
-                return True
-            if value.lower() in ("false", "0", "no"):
-                return False
+    if tp is bool and isinstance(value, str):
+        if value.lower() not in _BOOLS:
             raise ValueError(f"{key}: cannot parse {value!r} as bool")
-        return bool(value)
+        return _BOOLS[value.lower()]
     if tp in (int, float) and isinstance(value, str):
         value = parse_count(value, key)
-    if tp is int:
-        if isinstance(value, float) and not value.is_integer():
-            raise ValueError(f"{key}: expected int, got {value!r}")
-        return int(value)
-    if tp is float:
-        return float(value)
-    if tp is str:
-        return str(value)
-    return value
+    if tp is int and isinstance(value, float) and not value.is_integer():
+        raise ValueError(f"{key}: expected int, got {value!r}")
+    return tp(value) if tp in (bool, int, float, str) else value
 
 
 def flatten(d: dict, prefix: str = "") -> dict:
@@ -284,12 +267,9 @@ def flatten(d: dict, prefix: str = "") -> dict:
 
 def from_dict(cls, d: dict, prefix: str = ""):
     hints = typing.get_type_hints(cls)
-    names = {f.name for f in dataclasses.fields(cls)}
-    unknown = set(d) - names
-    if unknown:
+    if unknown := set(d) - {f.name for f in dataclasses.fields(cls)}:
         raise KeyError(f"unknown config key(s): {', '.join(prefix + k for k in sorted(unknown))}")
-    kwargs = {k: _coerce(v, hints[k], prefix + k) for k, v in d.items()}
-    return cls(**kwargs)
+    return cls(**{k: _coerce(v, hints[k], prefix + k) for k, v in d.items()})
 
 
 _SUFFIX = {"k": 1e3, "m": 1e6, "b": 1e9, "g": 1e9, "t": 1e12}
@@ -339,10 +319,8 @@ def apply_overrides(d: dict, overrides: list[str]) -> dict:
 def deep_merge(base: dict, upd: dict) -> dict:
     out = copy.deepcopy(base)
     for k, v in upd.items():
-        if isinstance(v, dict) and isinstance(out.get(k), dict):
-            out[k] = deep_merge(out[k], v)
-        else:
-            out[k] = copy.deepcopy(v)
+        nested = isinstance(v, dict) and isinstance(out.get(k), dict)
+        out[k] = deep_merge(out[k], v) if nested else copy.deepcopy(v)
     return out
 
 
@@ -353,15 +331,11 @@ def load_config_dict(path: str | Path) -> dict:
         return json.loads(path.read_text())
     d = tomllib.loads(path.read_text())
     parent = d.pop("inherit", None)
-    if parent:
-        d = deep_merge(load_config_dict(path.parent / parent), d)
-    return d
+    return deep_merge(load_config_dict(path.parent / parent), d) if parent else d
 
 
 def load_config(path: str | Path | None = None, overrides: list[str] | None = None) -> RunConfig:
-    d = load_config_dict(path) if path else {}
-    d = apply_overrides(d, overrides or [])
-    cfg = from_dict(RunConfig, d)
+    cfg = from_dict(RunConfig, apply_overrides(load_config_dict(path) if path else {}, overrides or []))
     validate(cfg)
     return cfg
 
@@ -375,13 +349,8 @@ def config_from_json(path: str | Path) -> RunConfig:
 
 
 def _strip(d: dict, keys: set[str], prefix: str = "") -> dict:
-    out = {}
-    for k, v in d.items():
-        full = prefix + k
-        if full in keys:
-            continue
-        out[k] = _strip(v, keys, full + ".") if isinstance(v, dict) else v
-    return out
+    return {k: _strip(v, keys, f"{prefix}{k}.") if isinstance(v, dict) else v
+            for k, v in d.items() if prefix + k not in keys}
 
 
 def trajectory_hash(cfg: RunConfig) -> str:
@@ -399,8 +368,8 @@ class Rule(typing.NamedTuple):
     ok: typing.Callable[[Any], bool]
 
 
-def _choice(*opts: str) -> Rule:
-    return Rule(" | ".join(opts), lambda v: v in opts)
+def _choice(*opts: str, note: str = "") -> Rule:
+    return Rule(" | ".join(opts) + (f" ({note})" if note else ""), lambda v: v in opts)
 
 
 def _num(lo: float, hi: float | None = None, lo_open: bool = False, hi_open: bool = False, note: str = "") -> Rule:
@@ -408,10 +377,10 @@ def _num(lo: float, hi: float | None = None, lo_open: bool = False, hi_open: boo
         text = f"{'>' if lo_open else '>='} {lo:g}"
     else:
         text = f"{'(' if lo_open else '['}{lo:g}, {hi:g}{')' if hi_open else ']'}"
+
     def ok(v):
-        if isinstance(v, bool) or not isinstance(v, (int, float)):
-            return False
-        return (v > lo if lo_open else v >= lo) and (hi is None or (v < hi if hi_open else v <= hi))
+        return (isinstance(v, (int, float)) and not isinstance(v, bool) and (v > lo if lo_open else v >= lo)
+                and (hi is None or (v < hi if hi_open else v <= hi)))
     return Rule(text + (f" ({note})" if note else ""), ok)
 
 
@@ -420,134 +389,86 @@ def _int(lo: int, note: str = "") -> Rule:
     return Rule("integer " + r.text, lambda v: isinstance(v, int) and r.ok(v))
 
 
-ANY = Rule("any", lambda v: True)
-BOOL = Rule("true | false", lambda v: isinstance(v, bool))
-POS = _num(0, lo_open=True)
-NONNEG = _num(0)
-FRACTION = _num(0, 1)
-BETA = Rule("0 (= nanoChat's per-group value) or a number in (0, 1)", lambda v: isinstance(v, (int, float)) and 0 <= v < 1)
-LR = _num(0, note="0 freezes those parameters")
+def _at_least(lo: int, text: str) -> Rule:
+    return Rule(text, lambda v: isinstance(v, int) and v >= lo)
+
+
+def _list(text: str) -> Rule:
+    return Rule("list of " + text, lambda v: isinstance(v, list))
+
+
 BUILTIN_DATASETS = ("climbmix", "fineweb-edu")   # scripts/prepare_data.py --dataset
 
-ALLOWED: dict[str, Rule] = {
+# Every true/false setting gets its rule from its type; the rest are listed here.
+ALLOWED: dict[str, Rule] = {k: Rule("true | false", lambda v: isinstance(v, bool))
+                            for k, v in flatten(to_dict(RunConfig())).items() if isinstance(v, bool)}
+for _rule, _keys in [  # settings that share a rule
+    (_num(0, lo_open=True), "model.mlp_hidden_mult model.qk_scale model.init_scale model.embed_init_std optim.lr_scale "
+                            "optim.adam_eps failure.divergence_delta"),
+    (_num(0), "model.lm_head_init_std model.proj_init_scale optim.weight_decay optim.adamw_matrix_wd"),
+    (_num(0, note="0 = off"), "model.logit_softcap optim.grad_clip optim.z_loss"),
+    (_num(0, note="0 freezes those parameters"), "optim.matrix_lr optim.embedding_lr optim.unembedding_lr "
+                                                 "optim.scalar_lr optim.adamw_matrix_lr"),
+    (_num(0, 1), "schedule.warmdown_ratio schedule.final_lr_frac data.shocks.fraction"),
+    (_int(0), "seed schedule.warmup_steps checkpoint.keep_every checkpoint.pre_failure_window "
+              "failure.post_failure_steps failure.min_steps"),
+    (_int(0, "0 = off"), "checkpoint.ring_size runtime.max_steps"),
+    (_int(1), "model.aspect_ratio fp8.amax_history_len schedule.num_steps data.device_batch_size data.shocks.length "
+              "telemetry.every checkpoint.every checkpoint.ring_every failure.divergence_patience runtime.eval_tokens "
+              "runtime.log_every"),
+    (Rule("0 (= nanoChat's per-group value) or a number in (0, 1)", lambda v: isinstance(v, (int, float)) and 0 <= v < 1),
+     "optim.adam_beta1 optim.adam_beta2"),
+    (_choice("e4m3", "e5m2"), "fp8.fwd_format fp8.bwd_format"),
+    (Rule("any", lambda v: True), "experiment.sweep experiment.notes"),
+]:
+    ALLOWED.update(dict.fromkeys(_keys.split(), _rule))
+ALLOWED |= {
     "run_id": Rule("any name without '/'", lambda v: "/" not in v),
-    "seed": _int(0),
     "runs_dir": Rule("a directory ('' = $INSTAB_RUNS_DIR or ./runs)", lambda v: True),
     "model.depth": _int(1, "number of transformer blocks"),
-    "model.aspect_ratio": _int(1),
     "model.head_dim": Rule("multiple of 16, e.g. 64 or 128", lambda v: isinstance(v, int) and v >= 16 and v % 16 == 0),
-    "model.n_kv_head": Rule("0 (= number of heads) or a divisor of the number of heads",
-                            lambda v: isinstance(v, int) and v >= 0),
+    "model.n_kv_head": _at_least(0, "0 (= number of heads) or a divisor of the number of heads"),
     "model.seq_len": _int(16),
     "model.window_pattern": Rule("letters L (full context) and S (quarter), e.g. L or SSSL",
                                  lambda v: bool(v) and all(c in "SL" for c in v.upper())),
-    "model.vocab_size": Rule("0 (= the dataset's vocab) or >= the dataset's vocab", lambda v: isinstance(v, int) and v >= 0),
+    "model.vocab_size": _at_least(0, "0 (= the dataset's vocab) or >= the dataset's vocab"),
     "model.mlp": _choice("relu2", "swiglu", "gelu"),
-    "model.mlp_hidden_mult": POS,
-    "model.qk_norm": BOOL,
-    "model.qk_scale": POS,
-    "model.logit_softcap": _num(0, note="0 = off"),
-    "model.value_embeds": BOOL,
-    "model.smear": BOOL,
-    "model.backout": BOOL,
-    "model.init_scale": POS,
-    "model.embed_init_std": POS,
-    "model.lm_head_init_std": NONNEG,
-    "model.zero_init_proj": BOOL,
-    "model.proj_init_scale": NONNEG,
-    "fp8.enabled": BOOL,
-    "fp8.backend": Rule("emulated | scaled_mm (needs an Ada/Hopper/Blackwell GPU; tensor or row granularity)",
-                        lambda v: v in ("emulated", "scaled_mm")),
-    "fp8.fwd_format": _choice("e4m3", "e5m2"),
-    "fp8.bwd_format": _choice("e4m3", "e5m2"),
-    "fp8.scaling": Rule("current | delayed (delayed needs granularity = tensor)", lambda v: v in ("current", "delayed")),
-    "fp8.amax_history_len": _int(1),
+    "fp8.backend": _choice("emulated", "scaled_mm", note="needs an Ada/Hopper/Blackwell GPU; tensor or row granularity"),
+    "fp8.scaling": _choice("current", "delayed", note="delayed needs granularity = tensor"),
     "fp8.amax_compute": _choice("max", "most_recent"),
     "fp8.granularity": _choice("tensor", "row", "block"),
-    "fp8.block_size": Rule("a divisor of the layer widths, e.g. 16, 32, 64, 128",
-                           lambda v: isinstance(v, int) and v >= 1),
-    "fp8.pow2_scales": BOOL,
+    "fp8.block_size": _at_least(1, "a divisor of the layer widths, e.g. 16, 32, 64, 128"),
     "fp8.margin": Rule("any integer (negative = deliberately saturate the largest values)", lambda v: isinstance(v, int)),
-    "fp8.include": Rule("list of module-name patterns, e.g. \"transformer.h.*.mlp.c_*\" or \"lm_head\"",
-                        lambda v: isinstance(v, list)),
-    "fp8.exclude": Rule("list of module-name patterns", lambda v: isinstance(v, list)),
-    "fp8.fast_accum": BOOL,
+    "fp8.include": _list('module-name patterns, e.g. "transformer.h.*.mlp.c_*" or "lm_head"'),
+    "fp8.exclude": _list("module-name patterns"),
     "optim.matrix_optimizer": _choice("muon", "adamw"),
-    "optim.lr_scale": POS,
-    "optim.matrix_lr": LR,
-    "optim.embedding_lr": LR,
-    "optim.unembedding_lr": LR,
-    "optim.scalar_lr": LR,
-    "optim.weight_decay": NONNEG,
-    "optim.adam_eps": POS,
-    "optim.adam_beta1": BETA,
-    "optim.adam_beta2": BETA,
-    "optim.adamw_matrix_lr": LR,
-    "optim.adamw_matrix_wd": NONNEG,
     "optim.muon_beta2": _num(0, 1, hi_open=True),
-    "optim.grad_clip": _num(0, note="0 = off"),
-    "optim.z_loss": _num(0, note="0 = off"),
-    "schedule.num_steps": _int(1),
     "schedule.train_tokens": _int(0, "0 = use num_steps; e.g. 100M"),
-    "schedule.warmup_steps": _int(0),
-    "schedule.warmdown_ratio": FRACTION,
-    "schedule.final_lr_frac": FRACTION,
     "schedule.weight_decay_schedule": _choice("cosine", "constant"),
     "data.dataset": Rule(" | ".join(BUILTIN_DATASETS) + " | the --name of a dataset you prepared | a path",
                          lambda v: isinstance(v, str) and v != ""),
     "data.subset_tokens": _int(0, "0 = all; otherwise at least device_batch_size x seq_len"),
-    "data.device_batch_size": _int(1),
-    "data.total_batch_size": Rule("a multiple of device_batch_size x seq_len (32 x 1024 = 32768 by default)",
-                                  lambda v: isinstance(v, int) and v >= 1),
-    "data.seed": Rule("-1 (= the run seed) or integer >= 0", lambda v: isinstance(v, int) and v >= -1),
+    "data.total_batch_size": _at_least(1, "a multiple of device_batch_size x seq_len (32 x 1024 = 32768 by default)"),
+    "data.seed": _at_least(-1, "-1 (= the run seed) or integer >= 0"),
     "data.shocks.steps": Rule("list of step numbers, e.g. [1500]",
                               lambda v: isinstance(v, list) and all(isinstance(x, int) and x >= 0 for x in v)),
     "data.shocks.kind": _choice("random", "repeat_token", "repeat_seq"),
-    "data.shocks.fraction": FRACTION,
-    "data.shocks.length": _int(1),
-    "telemetry.enabled": BOOL,
-    "telemetry.every": _int(1),
-    "telemetry.activations": BOOL,
-    "telemetry.params": BOOL,
-    "telemetry.residual": BOOL,
-    "telemetry.attention": BOOL,
     "telemetry.attention_rows": _int(1, "at most device_batch_size"),
-    "checkpoint.every": _int(1),
     "checkpoint.retention": _choice("failure_window", "all"),
-    "checkpoint.keep_every": _int(0),
-    "checkpoint.pre_failure_window": _int(0),
-    "checkpoint.ring_size": _int(0, "0 = off"),
-    "checkpoint.ring_every": _int(1),
-    "checkpoint.ring_grads": BOOL,
-    "checkpoint.ring_optimizer": BOOL,
-    "failure.divergence_delta": POS,
-    "failure.divergence_patience": _int(1),
     "failure.loss_ceiling": _num(0, note="0 = ln(vocab) + 2"),
-    "failure.post_failure_steps": _int(0),
-    "failure.min_steps": _int(0),
     "runtime.device": Rule("'' (auto) | cuda | cpu | mps", lambda v: v in ("", "cuda", "cpu", "mps")),
-    "runtime.deterministic": BOOL,
-    "runtime.compile": BOOL,
     "runtime.attn_backend": _choice("auto", "fa3", "sdpa_flash", "sdpa_math", "sdpa"),
     "runtime.eval_every": Rule("-1 (off) or integer >= 1", lambda v: isinstance(v, int) and (v == -1 or v >= 1)),
-    "runtime.eval_tokens": _int(1),
-    "runtime.log_every": _int(1),
-    "runtime.max_steps": _int(0, "0 = off"),
-    "experiment.family": Rule("list of family letters A-G", lambda v: isinstance(v, list)),
+    "experiment.family": _list("family letters A-G"),
     "experiment.severity": Rule("table of setting -> value", lambda v: isinstance(v, dict)),
-    "experiment.sweep": ANY,
-    "experiment.notes": ANY,
-    "experiment.tags": Rule("list of strings", lambda v: isinstance(v, list)),
+    "experiment.tags": _list("strings"),
 }
 
 
 def validate(cfg: RunConfig) -> None:
     """Raise ValueError listing every setting with a value outside its allowed range."""
-    errors = []
-    for key, value in flatten(to_dict(cfg)).items():
-        rule = ALLOWED.get(key)
-        if rule is not None and not rule.ok(value):
-            errors.append(f"{key} = {value!r}: allowed values are {rule.text}")
+    errors = [f"{key} = {value!r}: allowed values are {ALLOWED[key].text}"
+              for key, value in flatten(to_dict(cfg)).items() if key in ALLOWED and not ALLOWED[key].ok(value)]
     m, f, d = cfg.model, cfg.fp8, cfg.data
     if f.scaling == "delayed" and f.granularity != "tensor":
         errors.append("fp8.scaling = 'delayed' needs fp8.granularity = 'tensor'")

@@ -1,20 +1,12 @@
 """
-Per-step telemetry: tensor statistics collected on device, one host sync per step,
-written to Parquet in chunks aligned with checkpoints.
+Per-step telemetry: tensor statistics collected on device, copied to the host in the step's one sync, and written
+to Parquet in parts aligned with checkpoints. Schema: docs/DATASET.md.
 
-Two tables per run (see docs/DATASET.md for the full schema):
-
-  stats/tensors_*.parquet   long format, one row per (step, tensor)
-      step, idx, name, kind, layer, module, <STAT_COLS...>
+  stats/tensors_*.parquet   long format, one row per (step, tensor, kind): step, idx, name, kind, layer, module, STAT_COLS
   stats/scalars_*.parquet   one row per step: loss, lr, grad norm, logit stats, ...
 
-`idx` is the order in which a tensor is first recorded within a step, which is the
-execution order (forward activations, then backward gradients, then parameters,
-gradients, updates and optimizer state). The labeller uses it to find the *first*
-tensor to go non-finite inside a failing step.
-
-Statistics are a fixed vector of STAT_COLS; a tensor kind fills the columns that make
-sense for it and leaves the rest NaN.
+`idx` is the order in which a tensor is first recorded within a step, i.e. execution order; the labeller uses it to
+find the first tensor to go non-finite. Each kind fills the STAT_COLS that make sense for it and leaves the rest NaN.
 """
 
 from __future__ import annotations

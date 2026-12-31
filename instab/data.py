@@ -1,20 +1,10 @@
 """
-Deterministic, step-indexed training data.
+Deterministic, step-indexed training data (DECISIONS D3).
 
-The corpus is tokenised once (scripts/prepare_data.py) into a flat stream of uint16 tokens,
-documents separated by BOS. A training row is a window of seq_len + 1 tokens starting at
-row_id * seq_len. Rows are visited in a seeded random permutation, reshuffled each epoch.
-
-The batch for (step, micro_step) is a pure function of (data seed, step, micro_step), so:
-  * the data position needs no state beyond the step number (checkpoints stay simple);
-  * replay from any checkpoint sees exactly the same batches;
-  * a bf16 "twin" of an FP8 run sees exactly the same data.
-
-This differs from nanoChat, which tokenises on the fly with BOS-aligned best-fit packing and
-resumes only approximately. On-the-fly tokenisation would also bottleneck runs this small.
-
-Data shocks (failure family G) replace some rows of a batch at configured steps; they are
-also a pure function of (seed, step, micro_step).
+The corpus is tokenised once (scripts/prepare_data.py) into a flat stream of uint16 tokens, documents separated by
+BOS. Row r is the window of seq_len + 1 tokens starting at r * seq_len, and rows are visited in a seeded permutation,
+reshuffled each epoch. The batch for (step, micro_step) is a pure function of (data seed, step, micro_step), and so
+are data shocks (failure family G): replay and bf16 twins see exactly the same data, and checkpoints need no data state.
 """
 
 from __future__ import annotations

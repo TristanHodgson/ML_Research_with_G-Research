@@ -54,10 +54,9 @@ DATASETS = {
 def download(url_prefix: str, i: int, raw: Path, attempts: int = 5) -> Path:
     import requests
     name = f"shard_{i:05d}.parquet"
-    path = raw / name
+    path, tmp = raw / name, raw / f"{name}.tmp"
     if path.exists():
         return path
-    tmp = path.with_suffix(".parquet.tmp")
     for a in range(1, attempts + 1):
         try:
             with requests.get(f"{url_prefix}/{name}", stream=True, timeout=60) as r:
@@ -70,8 +69,7 @@ def download(url_prefix: str, i: int, raw: Path, attempts: int = 5) -> Path:
             return path
         except Exception as e:  # noqa: BLE001
             print(f"  download {name} attempt {a} failed: {e}", flush=True)
-            if tmp.exists():
-                tmp.unlink()
+            tmp.unlink(missing_ok=True)
             time.sleep(2 ** a)
     raise RuntimeError(f"could not download {url_prefix}/{name}")
 
@@ -101,8 +99,7 @@ def file_batches(patterns: list[str], text_column: str, used: list, batch: int =
     files = sorted({f for p in patterns for f in (glob.glob(p) or [p])})
     if not files:
         raise SystemExit("--files matched nothing")
-    for f in files:
-        p = Path(f)
+    for p in map(Path, files):
         if not p.exists():
             raise SystemExit(f"no such file: {p}")
         used.append(str(p))
@@ -110,7 +107,7 @@ def file_batches(patterns: list[str], text_column: str, used: list, batch: int =
             yield from parquet_batches(p, text_column)
         elif p.suffix == ".jsonl":
             docs = []
-            with open(p) as fh:
+            with open(p) as fh:  # streamed: a file may not fit in memory
                 for line in fh:
                     if line.strip():
                         docs.append(json.loads(line)[text_column])
