@@ -1,5 +1,5 @@
 # Rehearse a batch on a laptop: three tiny CPU runs, two per "machine", uploaded to a local folder
-# instead of S3. Every setting is explained in configs/batches/pilot.toml.
+# instead of S3. Every setting is explained in configs/batches/dataset.toml.
 #   scripts/aws_batch.sh configs/batches/tiny_cpu.toml --foreground      # the whole pipeline, about 2 min
 #   python scripts/batch.py status configs/batches/tiny_cpu.toml
 #   ls runs/_rehearsal_store/tiny_cpu/                                    # what S3 would hold

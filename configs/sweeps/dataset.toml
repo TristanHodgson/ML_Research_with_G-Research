@@ -1,0 +1,222 @@
+# The Phase 1 dataset: every failure family of PLAN.md (A-G), combined runs and healthy controls, on the
+# 50M model (depth 8). Trained by configs/batches/dataset.toml, which orders the runs in waves by seed:
+#
+#   wave 0 (seed 0): one run of every grid point below, about 110 runs. This is the pilot: once it is in,
+#                    every family's "fails after a healthy stretch" band can be read off (PLAN.md Phase 0).
+#   wave 1 (seed 1), wave 2 (seed 2): the same grid again with new seeds, so failure times vary.
+#   seeds 3-5: the extra healthy controls (group H).
+#
+# There was no pilot before this file was written, so every severity grid is deliberately WIDE. That is cheap:
+# a run that fails at once is stopped within a few hundred steps, and a run that never fails is a healthy
+# control, which the dataset needs anyway (about a third of all runs, PLAN.md). Most groups also step
+# optim.lr_scale (1-6) as an amplifier, so the same mechanism fails at different times.
+#
+#   python scripts/sweep.py list configs/sweeps/dataset.toml       # every run, with its settings
+#   python scripts/batch.py plan configs/batches/dataset.toml --offline
+#
+# Run ids are <group>-<grid values>-s<seed>, e.g. A-8-s1 (lr_scale 8, seed 1) or Bdel-128-3-s0.
+# experiment.family / severity are recorded for analysis and held-out splits, never as features.
+name = "dataset"
+base = "../base.toml"
+seeds = [0, 1, 2]
+
+# ------------------------------------------------------------------------------ healthy controls
+# The base config. Reference curve for the "above the median healthy run" divergence label.
+[[group]]
+id = "H"
+family = []
+seeds = [0, 1, 2, 3, 4, 5]
+
+# The same in bf16 (no FP8): what FP8 itself costs in loss.
+[[group]]
+id = "H-bf16"
+family = []
+overrides = { "fp8.enabled" = false, "experiment.tags" = ["bf16"] }
+seeds = [0, 1]
+
+# ------------------------------------------------------------------------------ A: learning rate
+# Attention- and output-logit growth (Wortsman et al. 2023). lr_scale multiplies every learning rate.
+[[group]]
+id = "A"
+family = ["A"]
+grid = { "optim.lr_scale" = [2, 3, 4, 6, 8, 12, 16, 32] }
+
+# Long warmups at high LR: the LR reaches the unstable range later, so failures come after a healthy stretch.
+[[group]]
+id = "A-warm"
+family = ["A"]
+grid = { "optim.lr_scale" = [8, 16, 32], "schedule.warmup_steps" = [250, 1000] }
+
+# The LR stays at its peak until step 2400 (warmdown over the last 20% instead of 65%): moderate LRs
+# get time to cause slow, late failures.
+[[group]]
+id = "A-late"
+family = ["A"]
+overrides = { "schedule.warmdown_ratio" = 0.2 }
+grid = { "optim.lr_scale" = [2, 3, 4, 6] }
+
+# The same LRs in bf16: which LR failures need FP8. Tagged bf16; not FP8 runs.
+[[group]]
+id = "A-bf16"
+family = ["A"]
+overrides = { "fp8.enabled" = false, "experiment.tags" = ["bf16"] }
+grid = { "optim.lr_scale" = [4, 8, 16, 32] }
+seeds = [0, 1]
+
+# ------------------------------------------------------------------------------ B: FP8 scaling recipe
+# FP8-specific by construction.
+
+# Delayed scaling: the scale comes from a history of maxima and goes stale when ranges grow.
+# History 1 is close to current scaling (a healthy contrast); 1024 is very stale.
+[[group]]
+id = "Bdel"
+family = ["B"]
+overrides = { "fp8.scaling" = "delayed" }
+grid = { "fp8.amax_history_len" = [1, 16, 128, 1024], "optim.lr_scale" = [1, 3] }
+
+# Over-scaling: a negative margin maps amax beyond the FP8 maximum, so the largest values saturate.
+[[group]]
+id = "Bmargin"
+family = ["B"]
+grid = { "fp8.margin" = [-1, -2, -3, -4, -6] }
+
+# Gradients in E4M3 instead of E5M2 (less range): small gradients underflow.
+[[group]]
+id = "Be4m3grad"
+family = ["B"]
+overrides = { "fp8.bwd_format" = "e4m3" }
+grid = { "optim.lr_scale" = [1, 2, 4] }
+
+# Weights and activations in E5M2 instead of E4M3 (less precision).
+[[group]]
+id = "Be5m2fwd"
+family = ["B"]
+overrides = { "fp8.fwd_format" = "e5m2" }
+grid = { "optim.lr_scale" = [1, 2, 4] }
+
+# The output projection (lm_head) in FP8 as well.
+[[group]]
+id = "Blmhead"
+family = ["B"]
+overrides = { "fp8.include" = ["transformer.h.*.attn.c_[qkv]", "transformer.h.*.attn.c_proj", "transformer.h.*.mlp.c_*", "lm_head"] }
+grid = { "optim.lr_scale" = [1, 2, 4] }
+
+# Finer scales (per row, per 32-element block) at LRs where per-tensor scaling is expected to fail (A-4, A-8):
+# expected to be MORE stable. A contrast that shows the recipe, not only the LR, decides the outcome.
+[[group]]
+id = "Bgran"
+family = ["B"]
+grid = { "fp8.granularity" = ["row", "block"], "optim.lr_scale" = [4, 8] }
+
+# ------------------------------------------------------------------------------ C: stabilisers removed
+# (Gradient clipping and z-loss are already off in the base config.)
+[[group]]
+id = "Cnoqk"
+family = ["C"]
+overrides = { "model.qk_norm" = false }
+grid = { "model.logit_softcap" = [15.0, 0.0], "optim.lr_scale" = [1, 2, 4] }
+
+[[group]]
+id = "Cnocap"
+family = ["C"]
+overrides = { "model.logit_softcap" = 0.0 }
+grid = { "optim.lr_scale" = [1, 2, 4] }
+
+# QK-norm kept but with larger q/k scales (default 1.2): sharper attention, towards entropy collapse.
+[[group]]
+id = "Cqkscale"
+family = ["C"]
+grid = { "model.qk_scale" = [2.5, 4.0], "optim.lr_scale" = [1, 2] }
+
+# ------------------------------------------------------------------------------ D: outlier activations
+# SwiGLU at equal parameters (Fishman et al. 2024: outliers that grow late in training).
+[[group]]
+id = "D"
+family = ["D"]
+overrides = { "model.mlp" = "swiglu", "model.mlp_hidden_mult" = 2.6667 }
+grid = { "optim.lr_scale" = [1, 2, 4, 6] }
+
+# Trained 3x longer (9000 steps, 1.2B tokens, well past Chinchilla): the late-onset failures. About 7.5 h each
+# on an A10G; machines start these early in their 24 h.
+[[group]]
+id = "Dlong"
+family = ["D"]
+overrides = { "model.mlp" = "swiglu", "model.mlp_hidden_mult" = 2.6667, "schedule.num_steps" = 9000 }
+grid = { "optim.lr_scale" = [1, 2, 3] }
+
+# ------------------------------------------------------------------------------ E: optimizer
+# AdamW instead of Muon for the block matrices; beta2 0.999 is the classic setting for update spikes.
+[[group]]
+id = "Eadamw"
+family = ["E"]
+overrides = { "optim.matrix_optimizer" = "adamw" }
+grid = { "optim.adamw_matrix_lr" = [0.002, 0.006, 0.02], "optim.adam_beta2" = [0.95, 0.999] }
+
+# No weight decay: weights and activations grow until they exceed FP8 ranges (expected late onset).
+[[group]]
+id = "Enowd"
+family = ["E"]
+overrides = { "optim.weight_decay" = 0.0 }
+grid = { "optim.lr_scale" = [1, 2, 4] }
+
+# Slow second-moment estimate in every Adam group: update spikes when gradients grow suddenly (Molybog et al. 2023).
+[[group]]
+id = "Ebeta2"
+family = ["E"]
+grid = { "optim.adam_beta2" = [0.999, 0.9999], "optim.lr_scale" = [1, 3] }
+
+# ------------------------------------------------------------------------------ F: initialisation
+# Failures tend to come early here (PLAN.md: use mildly), so two seeds.
+[[group]]
+id = "F"
+family = ["F"]
+grid = { "model.init_scale" = [2, 4, 8], "model.zero_init_proj" = [true, false] }
+seeds = [0, 1]
+
+# ------------------------------------------------------------------------------ G: data shocks
+# Ten steps of corrupted batches at a fixed step: little warning expected (the hard case), and recovered
+# spikes are useful hard negatives. The shock step itself varies when the failure can happen.
+[[group]]
+id = "G"
+family = ["G"]
+overrides = { "optim.lr_scale" = 2, "data.shocks.length" = 10, "data.shocks.fraction" = 1.0 }
+grid = { "data.shocks.steps" = [[800], [1600], [2400]], "data.shocks.kind" = ["random", "repeat_token"] }
+seeds = [0, 1]
+
+# ------------------------------------------------------------------------------ combined (two families, mild)
+# Real failures usually have more than one cause (PLAN.md). Each pairs two non-LR mechanisms at lr_scale 1.5.
+[[group]]
+id = "BC"          # no output softcap, and the lm_head in FP8: output logits overflow the FP8 head
+family = ["B", "C"]
+overrides = { "fp8.include" = ["transformer.h.*.attn.c_[qkv]", "transformer.h.*.attn.c_proj", "transformer.h.*.mlp.c_*", "lm_head"] }
+grid = { "model.logit_softcap" = [0.0], "optim.lr_scale" = [1.5] }
+
+[[group]]
+id = "BD"          # SwiGLU outliers against stale delayed scales
+family = ["B", "D"]
+overrides = { "model.mlp" = "swiglu", "model.mlp_hidden_mult" = 2.6667, "fp8.scaling" = "delayed" }
+grid = { "fp8.amax_history_len" = [128], "optim.lr_scale" = [1.5] }
+
+[[group]]
+id = "DE"          # SwiGLU without weight decay: outliers free to grow
+family = ["D", "E"]
+overrides = { "model.mlp" = "swiglu", "model.mlp_hidden_mult" = 2.6667 }
+grid = { "optim.weight_decay" = [0.0], "optim.lr_scale" = [1.5] }
+
+[[group]]
+id = "CE"          # no QK-norm and no weight decay: attention logits grow with the weights
+family = ["C", "E"]
+overrides = { "model.qk_norm" = false }
+grid = { "optim.weight_decay" = [0.0], "optim.lr_scale" = [1.5] }
+
+[[group]]
+id = "BE"          # very stale delayed scales while weights grow
+family = ["B", "E"]
+overrides = { "fp8.scaling" = "delayed" }
+grid = { "fp8.amax_history_len" = [1024], "optim.weight_decay" = [0.0], "optim.lr_scale" = [1.5] }
+
+[[group]]
+id = "CF"          # no QK-norm and a larger initialisation
+family = ["C", "F"]
+overrides = { "model.qk_norm" = false }
+grid = { "model.init_scale" = [2], "optim.lr_scale" = [1.5] }

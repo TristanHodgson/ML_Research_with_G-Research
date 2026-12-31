@@ -54,7 +54,10 @@ If it fails, narrow it down, one change at a time:
 3. `fp8.pow2_scales=true` (the default). Non-pow2 scales use TF32 GEMMs.
 4. Check that `CUBLAS_WORKSPACE_CONFIG=:4096:8` is set *before* torch initialises CUDA. `scripts/train.py` sets it at the top.
 
-If run-to-run passes but replay fails, the cause is state not captured in the checkpoint. Look at `compare_state` output for the first differing tensor. Add the missing state to `Trainer.state_dict` and add a test variant in `tests/test_train_replay.py`.
+If run-to-run passes but replay fails, the replayed state differs from the recorded one. Two causes so far:
+
+- State not captured in the checkpoint. Look at `compare_state` output for the first differing tensor. Add the missing state to `Trainer.state_dict` and add a test variant in `tests/test_train_replay.py`.
+- Something recomputed on load on a different device than at init (init runs on CPU). Symptom: the very first replayed step already differs, by a tiny amount. The rotary tables were one such case ([DECISIONS D17](DECISIONS.md)).
 
 Then try the throughput with several runs per GPU:
 

@@ -237,8 +237,14 @@ class GPT(nn.Module):
             ve.to(dtype=self.compute_dtype)
 
     def restore_buffers(self) -> None:
-        """(Re)compute the non-persistent buffers (rotary tables): at init, and after load_state_dict."""
-        self.cos, self.sin = self._rotary(self.dims.seq_len, self.dims.head_dim, device=self.lm_head.weight.device)
+        """(Re)compute the non-persistent buffers (rotary tables): at init, and after load_state_dict.
+
+        Always computed on CPU, then moved. Init runs on CPU (build_model), while a checkpoint is loaded into a
+        model already on the GPU; CUDA's pow/cos/sin can differ from CPU's in the last bit, so recomputing the
+        tables there broke bitwise replay and resume on GPU (first seen on an L4, DECISIONS D17)."""
+        cos, sin = self._rotary(self.dims.seq_len, self.dims.head_dim, device="cpu")
+        dev = self.lm_head.weight.device
+        self.cos, self.sin = cos.to(dev), sin.to(dev)
 
     # --------------------------------------------------------------- forward
     def forward(self, idx: torch.Tensor, targets: torch.Tensor, z_loss: float = 0.0,

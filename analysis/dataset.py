@@ -11,8 +11,8 @@ writes
 Per-step statistics stay in each run directory (stats/*.parquet); `run_dir` in runs.parquet points
 to them, and load_stats() reads them.
 
-Leakage guard: `cfg.*`, `family` and `severity` columns describe how a run was configured. They are
-for analysis, stratification and held-out splits only, never predictor features (docs/DATASET.md).
+Leakage guard: `cfg.*`, `family`, `severity` and `gpu` columns describe how and where a run was trained.
+They are for analysis, stratification and held-out splits only, never predictor features (docs/DATASET.md).
 """
 
 from __future__ import annotations
@@ -77,6 +77,7 @@ def build_dataset(roots, out: str | Path, cfg: LabelConfig | None = None, use_re
     rows, events, mechs = [], [], []
     for lab, rd in zip(labels, run_dirs):
         conf = json.loads((rd / "config.json").read_text())
+        env = json.loads((rd / "env.json").read_text()) if (rd / "env.json").is_file() else {}
         d = asdict(lab)
         nan = d.pop("nan") or {}
         first = nan.get("first_tensor") or {}
@@ -90,7 +91,9 @@ def build_dataset(roots, out: str | Path, cfg: LabelConfig | None = None, use_re
                "nan_first_tensor": first.get("name"), "nan_first_kind": first.get("kind"),
                "nan_phase": first.get("phase"), "first_anomaly": anomalies[0]["name"] if anomalies else None,
                "first_anomaly_lead": anomalies[0]["lead"] if anomalies else None, "run_dir": str(rd),
-               "sweep": conf.get("experiment", {}).get("sweep", "")}
+               "sweep": conf.get("experiment", {}).get("sweep", ""),
+               # runs come from several GPU types (L4, A10G): a run replays bitwise only on its own type
+               "gpu": (env.get("gpu") or {}).get("name") or env.get("device")}
         row.update({f"cfg.{k}": v for k, v in _flatten(conf).items() if not k.startswith("experiment.")})
         rows.append(row)
     runs = pd.DataFrame(rows)

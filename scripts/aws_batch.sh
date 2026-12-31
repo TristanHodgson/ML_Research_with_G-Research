@@ -3,14 +3,14 @@
 # (configs/batches/*.toml: which runs, how many per machine, where results go), uploads each run as it
 # ends, then shuts itself down.
 #
-#   git clone https://github.com/TristanHodgson/ML_Research_with_G-Research.git instab && instab/scripts/aws_batch.sh configs/batches/pilot.toml
+#   git clone https://github.com/TristanHodgson/ML_Research_with_G-Research.git instab && instab/scripts/aws_batch.sh configs/batches/dataset.toml
 #
 # First it checks the machine (GPU and driver, Python >= 3.11, disk, S3 access) and stops with a message
 # if something is wrong. Then it carries on in the background and you can log out. The rest takes
 # hours: install the environment (setup.sh gpu), fetch the data, check determinism, train, upload, shut down.
 #
 #   tail -f ~/instab-batch.log                                   # follow it on the machine
-#   python scripts/batch.py status configs/batches/pilot.toml   # or from anywhere with access to the bucket
+#   python scripts/batch.py status configs/batches/dataset.toml   # or from anywhere with access to the bucket
 #
 # Options, after the batch file:
 #   key=value       change a batch setting for this machine, e.g. runs_per_machine=3 only='^A-'
@@ -96,6 +96,16 @@ ON_EC2=0; [[ -n "$INSTANCE_ID" ]] && ON_EC2=1
 host=$(hostname -s 2>/dev/null || true)
 export INSTAB_MACHINE="${INSTANCE_ID:-${host:-${HOSTNAME:-machine}}}-$(date -u +%Y%m%d-%H%M%S)"
 export INSTAB_INSTANCE_TYPE="$INSTANCE_TYPE"
+# When the machine started: its boot time on EC2 (our machines are cut off 24 h after launch, and the
+# batch setting deadline_hours counts from here), otherwise now. Set INSTAB_MACHINE_START (epoch seconds) to override.
+if [[ -z "${INSTAB_MACHINE_START:-}" ]]; then
+  if (( ON_EC2 )) && [[ -r /proc/uptime ]]; then
+    INSTAB_MACHINE_START=$(( $(date +%s) - $(cut -d. -f1 /proc/uptime) ))
+  else
+    INSTAB_MACHINE_START=$(date +%s)
+  fi
+fi
+export INSTAB_MACHINE_START
 
 # Only one batch per machine.
 if pgrep -f "scripts/batch.py run" >/dev/null; then

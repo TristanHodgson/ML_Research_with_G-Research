@@ -1,0 +1,74 @@
+# Held-out larger model for research question 3 (does a detector trained on the 50M model transfer?):
+# depth 10 (width 640, about 86M parameters, about 1.8x the cost per step). One seed of a mid-severity point
+# from each family, using the same group ids as configs/sweeps/dataset.toml so runs can be matched.
+# Never train the detector on these. Severity bands may shift with size; finding out is part of the question.
+# configs/batches/dataset.toml trains this sweep last, after every depth-8 run.
+name = "transfer_d10"
+base = "../base.toml"
+seeds = [0]
+
+[overrides]
+"model.depth" = 10
+"data.device_batch_size" = 16     # a bigger model: half the micro-batch, so it fits in 24 GB
+
+[[group]]
+id = "H"
+family = []
+seeds = [0, 1]
+
+[[group]]
+id = "A"
+family = ["A"]
+grid = { "optim.lr_scale" = [4, 8, 16] }
+
+[[group]]
+id = "Bdel"
+family = ["B"]
+overrides = { "fp8.scaling" = "delayed" }
+grid = { "fp8.amax_history_len" = [1024], "optim.lr_scale" = [3] }
+
+[[group]]
+id = "Bmargin"
+family = ["B"]
+grid = { "fp8.margin" = [-3] }
+
+[[group]]
+id = "Blmhead"
+family = ["B"]
+overrides = { "fp8.include" = ["transformer.h.*.attn.c_[qkv]", "transformer.h.*.attn.c_proj", "transformer.h.*.mlp.c_*", "lm_head"] }
+grid = { "optim.lr_scale" = [2] }
+
+[[group]]
+id = "Cnoqk"
+family = ["C"]
+overrides = { "model.qk_norm" = false }
+grid = { "model.logit_softcap" = [15.0], "optim.lr_scale" = [2] }
+
+[[group]]
+id = "Cnocap"
+family = ["C"]
+overrides = { "model.logit_softcap" = 0.0 }
+grid = { "optim.lr_scale" = [2] }
+
+[[group]]
+id = "D"
+family = ["D"]
+overrides = { "model.mlp" = "swiglu", "model.mlp_hidden_mult" = 2.6667 }
+grid = { "optim.lr_scale" = [2] }
+
+[[group]]
+id = "Eadamw"
+family = ["E"]
+overrides = { "optim.matrix_optimizer" = "adamw" }
+grid = { "optim.adamw_matrix_lr" = [0.006], "optim.adam_beta2" = [0.999] }
+
+[[group]]
+id = "Enowd"
+family = ["E"]
+overrides = { "optim.weight_decay" = 0.0 }
+grid = { "optim.lr_scale" = [2] }
+
+[[group]]
+id = "F"
+family = ["F"]
+grid = { "model.init_scale" = [4], "model.zero_init_proj" = [false] }

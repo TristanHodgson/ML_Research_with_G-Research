@@ -11,6 +11,12 @@ machine trains (`runs_per_machine`). `scripts/aws_batch.sh` sets the machine up 
    directory to `upload_to` as soon as the run ends (its telemetry also every `sync_every_minutes` during it),
 4. keeps a summary of the machine in the store, which `scripts/batch.py status` shows from anywhere.
 
+Machines may be cut off after a fixed time (24 h on our AWS account). With `deadline_hours`, a machine only
+claims a run it expects to finish and upload before that many hours after boot: the estimate is the run's
+steps x the base config's measured seconds per step on this GPU (determinism check, then the runs it has
+trained) x relative_step_cost(cfg) x SAFETY. A run still training at the deadline is stopped and given back.
+With `budget_gbp`, machines stop claiming once the batch's machines (from their summaries) have cost that much.
+
 Any number of machines can run the same batch at once. They share the work through claim files in
 the store, created with a conditional write (S3 `If-None-Match: *`), so no run is trained twice:
 
@@ -33,6 +39,7 @@ from __future__ import annotations
 
 import dataclasses
 import fnmatch
+import hashlib
 import json
 import math
 import os
@@ -78,6 +85,19 @@ class BatchSpec:
     claim_timeout_minutes: float = 60.0
     seconds_per_step: float = 2.94
     gbp_per_hour: float = 0.8
+    order: str = "listed"              # listed | by_seed (all seed-0 runs of a sweep first, then seed 1, ...)
+    deadline_hours: float = 0.0        # every run finished and uploaded by then (hours after boot); 0 = none
+    budget_gbp: float = 0.0            # stop claiming once the batch's machines have cost this much; 0 = none
+    instance_prices: dict[str, float] = field(default_factory=dict)   # £/h by EC2 instance type
+
+    def price(self, instance_type: str) -> float:
+        """£ per hour of a machine of this type (gbp_per_hour if the type is not listed)."""
+        return self.instance_prices.get(instance_type, self.gbp_per_hour)
+
+
+ORDERS = ("listed", "by_seed")
+SAFETY = 1.2           # run-time estimates are multiplied by this before checking them against the deadline
+RUN_OVERHEAD_H = 0.15  # per run on top of its steps: compile, evaluations, upload
 
 
 def load_batch(path: str | Path, overrides: list[str] | None = None) -> BatchSpec:
@@ -136,6 +156,14 @@ def validate_batch(s: BatchSpec) -> None:
                       f"{HEARTBEAT_MINUTES} min)")
     if s.seconds_per_step <= 0 or s.gbp_per_hour < 0:
         errors.append("seconds_per_step must be > 0 and gbp_per_hour >= 0")
+    if s.order not in ORDERS:
+        errors.append(f"order = {s.order!r}: one of {' | '.join(ORDERS)}")
+    if s.deadline_hours < 0 or 0 < s.deadline_hours < 1:
+        errors.append("deadline_hours: 0 (no deadline) or at least 1")
+    if s.budget_gbp < 0:
+        errors.append("budget_gbp: must be >= 0 (0 = no limit)")
+    if any(v < 0 for v in s.instance_prices.values()):
+        errors.append("instance_prices: prices must be >= 0")
     if errors:
         raise ValueError("invalid batch settings:\n  " + "\n  ".join(errors))
 
@@ -402,9 +430,10 @@ class Candidate:
 
 
 def claim_next(store, candidates: list[Candidate], record: dict, timeout_s: float, skip=(),
-               now: float | None = None) -> tuple[Candidate, int] | None:
-    """Claim the first run, in batch order, that nobody has finished or is training. Returns (run, attempt),
-    or None when there is nothing left. Safe against other machines claiming at the same moment."""
+               now: float | None = None, fits=None) -> tuple[Candidate, int] | None:
+    """Claim the first run, in batch order, that nobody has finished or is training, and for which
+    `fits(candidate)` (if given) is true. Returns (run, attempt), or None when there is nothing left.
+    Safe against other machines claiming at the same moment."""
     now = time.time() if now is None else now
     claims = {s: read_claims(store, s) for s in dict.fromkeys(c.sweep for c in candidates)}
     for c in candidates:
@@ -413,11 +442,19 @@ def claim_next(store, candidates: list[Candidate], record: dict, timeout_s: floa
         cl = claims[c.sweep].get(c.run_id, Claim())
         if cl.state(now, timeout_s) not in ("todo", "stale"):
             continue
+        if fits is not None and not fits(c):
+            continue
         k = cl.attempts + 1
         body = json.dumps({**record, "run": c.key, "attempt": k, "claimed": _iso(now)}, indent=1)
         if store.put_text(claim_key(c.sweep, c.run_id, k), body, if_absent=True):
             return c, k
     return None
+
+
+def unclaim(store, sweep: str, run_id: str, attempt: int) -> None:
+    """Give back a run this machine claimed but will not finish (deadline): the next machine that asks
+    takes it at once instead of waiting for the claim to time out, and trains it from step 0."""
+    store.delete(claim_key(sweep, run_id, attempt))
 
 
 def release(store, sweeps: list[str], run_ids: list[str], crashed: bool) -> list[str]:
@@ -454,7 +491,11 @@ def candidates_for(spec: BatchSpec, write: bool = False) -> list[Candidate]:
         else:
             _, runs = expand(path)
             d = Path(runs[0].runs_dir)
-            entries = [{"run_id": r.run_id, "config": None, "_cfg": r} for r in runs]
+            entries = [{"run_id": r.run_id, "config": None, "seed": r.seed, "_cfg": r} for r in runs]
+        if spec.order == "by_seed":
+            # Waves: every seed-0 run of the sweep before any seed-1 run, and so on. Inside a wave the order
+            # is a fixed shuffle, so neither the family nor the GPU type a run lands on follows the file order.
+            entries = sorted(entries, key=lambda e: (e["seed"], hashlib.sha256(e["run_id"].encode()).hexdigest()))
         out += [Candidate(name, d, e) for e in entries if not pat or pat.search(e["run_id"])]
     return out
 
@@ -462,6 +503,62 @@ def candidates_for(spec: BatchSpec, write: bool = False) -> list[Candidate]:
 def _steps(cfg) -> int:
     n = cfg.schedule.num_steps
     return min(n, cfg.runtime.max_steps) if cfg.runtime.max_steps > 0 else n
+
+
+def _flops_per_step(cfg) -> float:
+    """6 x matmul parameters + attention, times tokens per step: Model.flops_per_token from the config alone
+    (this module cannot import torch). Assumes the 8k vocab when model.vocab_size = 0."""
+    m = cfg.model
+    width = -(-m.depth * m.aspect_ratio // m.head_dim) * m.head_dim
+    heads = width // m.head_dim
+    kv = m.n_kv_head or heads
+    hidden = int(round(m.mlp_hidden_mult * width / 64)) * 64
+    per_block = (width * heads * m.head_dim + 2 * width * kv * m.head_dim + width * width
+                 + width * hidden * (3 if m.mlp == "swiglu" else 2))
+    vocab = -(-(m.vocab_size or 8192) // 64) * 64
+    attn = 12 * m.depth * heads * m.head_dim * m.seq_len
+    return (6 * (m.depth * per_block + width * vocab) + attn) * cfg.data.total_batch_size
+
+
+def relative_step_cost(cfg) -> float:
+    """Time of one training step of `cfg` relative to configs/base.toml's, estimated from FLOPs
+    (a depth-10 model is about 1.8x). Step times are measured for the base config and scaled by this."""
+    from instab.config import RunConfig
+    return _flops_per_step(cfg) / _flops_per_step(RunConfig())
+
+
+def run_hours(cfg, base_step_s: float) -> float:
+    """Upper bound on the hours a run takes, if it trains to its last step: steps x the base config's
+    seconds per step on this GPU x relative cost, with a safety margin, plus compile, evals and upload."""
+    return _steps(cfg) * base_step_s * relative_step_cost(cfg) * SAFETY / 3600 + RUN_OVERHEAD_H
+
+
+def batch_spend(spec: BatchSpec, store) -> tuple[float, dict[str, float]]:
+    """What the batch's machines have cost so far: (£, {instance type: machine-hours}), from the summaries
+    the machines keep in the store (a running machine's is at most a heartbeat old). Machine time counts
+    from boot when the machine recorded it, else from when the batch started on it."""
+    gbp, hours = 0.0, {}
+    for k in sorted(store.list(f"_batches/{spec.name}/")):
+        if not k.endswith("/summary.json"):
+            continue
+        try:
+            sm = json.loads(store.get_text(k) or "{}")
+            t1 = datetime.fromisoformat(sm["updated"]).timestamp()
+            t0 = datetime.fromisoformat(sm.get("machine_started") or sm["started"]).timestamp()
+        except (json.JSONDecodeError, KeyError, ValueError):
+            continue
+        h = max(0.0, t1 - t0) / 3600
+        itype = sm.get("instance_type") or ""
+        hours[itype or "unknown"] = hours.get(itype or "unknown", 0.0) + h
+        gbp += h * spec.price(itype)
+    return gbp, hours
+
+
+def _spend_line(spec: BatchSpec, gbp: float, hours: dict[str, float]) -> str:
+    by_type = ", ".join(f"{t} {h:.0f} h" for t, h in sorted(hours.items()))
+    return (f"Spent so far: about £{gbp:.0f} on {sum(hours.values()):.0f} machine-hours"
+            + (f" ({by_type})" if by_type else "")
+            + (f"; budget £{spec.budget_gbp:.0f}, machines stop claiming runs at that point" if spec.budget_gbp else ""))
 
 
 def plan(spec: BatchSpec, batch_file: str, store=None) -> str:
@@ -482,10 +579,15 @@ def plan(spec: BatchSpec, batch_file: str, store=None) -> str:
             store_note = f"  (could not read {store.url}: {str(e).splitlines()[0]})"
     todo = [c for c in cands if states.get(c.key, "todo") in ("todo", "stale")]
     sps, gbp = spec.seconds_per_step, spec.gbp_per_hour
-    run_h = {k: v * sps / 3600 + 0.05 for k, v in steps.items()}  # + ~3 min compile, evals, upload
+    # + ~3 min compile, evals, upload; a depth-10 run costs ~1.8x per step (relative_step_cost)
+    run_h = {c.key: steps[c.key] * sps * relative_step_cost(c.entry["_cfg"]) / 3600 + 0.05 for c in cands}
     todo_h = sum(run_h[c.key] for c in todo)
     per = spec.runs_per_machine or len(todo) or 1
     machines = math.ceil(len(todo) / per) if todo else 0
+    usable_h = spec.deadline_hours - 1.0  # setup, determinism check, and the tail no run fits into
+    if spec.deadline_hours and todo:
+        machines = max(machines if spec.runs_per_machine else 0, math.ceil(todo_h / usable_h))
+    too_long = [c.key for c in todo if spec.deadline_hours and run_hours(c.entry["_cfg"], sps) > usable_h]
     by_sweep = {}
     for c in cands:
         by_sweep[c.sweep] = by_sweep.get(c.sweep, 0) + 1
@@ -501,18 +603,30 @@ def plan(spec: BatchSpec, batch_file: str, store=None) -> str:
         lines.append("  in store:    " + ", ".join(f"{n} {s}" for s, n in sorted(counts.items())))
     elif store_note:
         lines.append(store_note)
+    if store is not None and not store_note:
+        lines.append("  " + _spend_line(spec, *batch_spend(spec, store)))
     lines += [
-        f"  to do:       {len(todo)} runs, about {todo_h:.0f} GPU-hours, about £{todo_h * gbp:.0f}"
-        f"  (estimate: {sps} s/step, £{gbp}/h; set seconds_per_step and gbp_per_hour)",
+        f"  to do:       {len(todo)} runs, at most about {todo_h:.0f} GPU-hours, at most about £{todo_h * gbp:.0f}"
+        f"  (if every run trained to its last step; failing runs stop early. {sps} s/step, £{gbp}/h)",
+        "  order:       " + ("as listed in the sweep files" if spec.order == "listed" else
+                             "in waves: every seed-0 run of a sweep, then seed 1, ... (shuffled inside a wave)"),
         "  per machine: " + (f"up to {spec.runs_per_machine} runs" if spec.runs_per_machine else "runs until none are left")
         + f", {spec.runs_per_gpu} at a time per GPU"
-        + (f", stops starting runs after {spec.max_hours} h" if spec.max_hours else ""),
+        + (f", stops starting runs after {spec.max_hours} h" if spec.max_hours else "")
+        + (f"; only starts a run it can finish and upload within {spec.deadline_hours:g} h of booting"
+           if spec.deadline_hours else ""),
     ]
+    if spec.budget_gbp:
+        lines.append(f"  budget:      £{spec.budget_gbp:.0f} for the whole batch: machines stop claiming runs once "
+                     "their recorded cost reaches it")
     if todo:
-        lines.append(f"  machines:    {machines} machines cover it, about {todo_h / machines:.1f} h each, "
+        lines.append(f"  machines:    about {machines} machines cover it, about {todo_h / machines:.1f} h each, "
                      "+ about 0.3 h of setup each"
                      + ("; + about 0.5 h for the determinism check on the first machine per GPU type and commit"
                         if spec.determinism_check_steps else ""))
+    if too_long:
+        lines.append(f"  WARNING:     {len(too_long)} runs may never fit in deadline_hours = {spec.deadline_hours:g} "
+                     f"at {sps} s/step: " + ", ".join(too_long[:5]) + (" ..." if len(too_long) > 5 else ""))
     lines += [
         f"  results:     {spec.upload_to.rstrip('/')}/<sweep>/<run_id>/"
         + ("  (telemetry, checkpoints and dense dumps)" if spec.upload_snapshots else "  (telemetry only)"),
@@ -555,7 +669,7 @@ def status(spec: BatchSpec, store) -> str:
              "  " + "sweep".ljust(w) + "  total  " + "  ".join(f"{o:>9}" for o in order)]
     for s, total, counts in rows:
         lines.append("  " + s.ljust(w) + f"  {total:5d}  " + "  ".join(f"{counts.get(o, 0):9d}" for o in order))
-    lines.append("")
+    lines += ["", _spend_line(spec, *batch_spend(spec, store)), ""]
     summaries = sorted(k for k in store.list(f"_batches/{spec.name}/") if k.endswith("/summary.json"))
     if summaries:
         lines.append("Machines:")
@@ -627,6 +741,55 @@ class BatchRunner:
         self.t0 = time.time()
         self.summary: dict = {}
         self.failed_uploads: list[Active] = []
+        # When the machine started (aws_batch.sh passes the boot time on EC2), and so when it must be done.
+        start = os.environ.get("INSTAB_MACHINE_START", "")
+        self.machine_start = float(start) if start else self.t0
+        self.deadline = self.machine_start + spec.deadline_hours * 3600 if spec.deadline_hours else None
+        self.price = spec.price(os.environ.get("INSTAB_INSTANCE_TYPE", ""))
+        # Seconds per step of the base config on this GPU: from the determinism check if it runs, then from
+        # the runs this machine trains (normalised by relative_step_cost). Used to decide what still fits.
+        self.base_step_s = spec.seconds_per_step
+        self.observed_step_s: list[float] = []
+        self._cfgs: dict[str, Any] = {}
+
+    # --------------------------------------------------------------- time and money
+    def step_s(self) -> float:
+        """Base-config seconds per step to plan with: the measured value, or what runs here took if slower."""
+        obs = sorted(self.observed_step_s)
+        return max(self.base_step_s, obs[len(obs) // 2]) if obs else self.base_step_s
+
+    def _cfg(self, cand: Candidate):
+        if cand.key not in self._cfgs:
+            from instab.config import config_from_json
+            self._cfgs[cand.key] = cand.entry.get("_cfg") or config_from_json(cand.entry["config"])
+        return self._cfgs[cand.key]
+
+    def est_hours(self, cand: Candidate) -> float:
+        return run_hours(self._cfg(cand), self.step_s())
+
+    def hours_left(self) -> float:
+        return (self.deadline - time.time()) / 3600 if self.deadline else math.inf
+
+    def _fits(self, spent: float):
+        """Predicate for claim_next: the run can finish before the deadline, and within the budget."""
+        def fits(c: Candidate) -> bool:
+            h = self.est_hours(c)
+            return h <= self.hours_left() and not (self.spec.budget_gbp and spent + h * self.price > self.spec.budget_gbp)
+        return fits
+
+    def _why_nothing_claimed(self, skip, spent: float) -> str:
+        now = time.time()
+        claims = {s: read_claims(self.store, s) for s in dict.fromkeys(c.sweep for c in self.cands)}
+        left = [c for c in self.cands if c.key not in skip
+                and claims[c.sweep].get(c.run_id, Claim()).state(now, self.timeout_s) in ("todo", "stale")]
+        if not left:
+            return "no runs left to claim"
+        if self.spec.budget_gbp and any(self.est_hours(c) <= self.hours_left() for c in left):
+            return (f"budget: the batch's machines have cost about £{spent:.0f} of budget_gbp = "
+                    f"£{self.spec.budget_gbp:g}; {len(left)} runs left untrained")
+        return (f"deadline: none of the {len(left)} runs left fits in the {self.hours_left():.1f} h before "
+                f"deadline_hours = {self.spec.deadline_hours:g} (shortest needs about "
+                f"{min(self.est_hours(c) for c in left):.1f} h at {self.step_s():.2f} s/step)")
 
     # --------------------------------------------------------------- bookkeeping
     def _mkey(self, name: str) -> str:
@@ -667,11 +830,15 @@ class BatchRunner:
         self.commit = git_info()["commit"]
         self.record = {"machine": self.machine, "instance_type": os.environ.get("INSTAB_INSTANCE_TYPE", ""),
                        "gpu": self.gpu_name, "commit": self.commit, "batch": spec.name}
-        self.summary = {**self.record, "started": _iso(self.t0), "state": "setting up", "reason": "",
-                        "settings": dataclasses.asdict(spec), "runs": []}
+        self.summary = {**self.record, "started": _iso(self.t0), "machine_started": _iso(self.machine_start),
+                        "deadline": _iso(self.deadline) if self.deadline else None, "gbp_per_hour": self.price,
+                        "state": "setting up", "reason": "", "settings": dataclasses.asdict(spec), "runs": []}
         hw = "CPU only" if self.gpus == ["cpu"] else f"{len(self.gpus)} x {self.gpu_name}"
         log(f"batch '{spec.name}' on machine {self.machine} ({hw}), "
             f"commit {self.commit[:12]}; results go to {self.store.url}")
+        if self.deadline:
+            log(f"deadline: every run is finished and uploaded by {_iso(self.deadline)} "
+                f"({self.hours_left():.1f} h from now; deadline_hours = {spec.deadline_hours:g} after the machine started)")
         self.publish()
         try:
             self.cands = candidates_for(spec, write=True)
@@ -779,6 +946,7 @@ class BatchRunner:
         if prev is not None:
             ok = json.loads(prev).get("ok")
             if ok:
+                self._use_measured_step_time(json.loads(prev))
                 log(f"determinism check: already passed on {self.gpu_name} at this commit ({self.store.url}/{key})")
                 return
             raise BatchStop(f"the determinism check failed on {self.gpu_name} at this commit "
@@ -806,6 +974,17 @@ class BatchRunner:
             raise BatchStop(f"determinism check FAILED on {self.gpu_name}: report at {self.store.url}/{key}; "
                             "fix it before training the dataset (docs/RUNBOOK.md section 4)")
         log(f"determinism check: passed; {report.get('timing', {}).get('median_step_s')} s/step")
+        self._use_measured_step_time(report)
+
+    def _use_measured_step_time(self, report: dict) -> None:
+        """The determinism check trains the base config on this GPU type: its step time is what run-time
+        estimates start from (until this machine has trained runs of its own)."""
+        s = (report.get("timing") or {}).get("median_step_s")
+        if isinstance(s, (int, float)) and s > 0:
+            self.base_step_s = float(s)
+            self.summary["base_step_s"] = self.base_step_s
+            log(f"run-time estimates: {s:.2f} s/step for the base config on {self.gpu_name}, "
+                f"so a 3000-step base run is planned as {3000 * s * SAFETY / 3600 + RUN_OVERHEAD_H:.1f} h")
 
     def train(self) -> str:
         """Claim and train runs until the limit, the time budget or the batch runs out. Returns why it stopped."""
@@ -830,15 +1009,20 @@ class BatchRunner:
                         continue
                     del running[slot]
                     self.finish_run(a, state)
+                if self.deadline and running and time.time() >= self.deadline:
+                    reason = self._stop_at_deadline(running, reason)
+                    break
                 if not reason and limit and started >= limit:
                     reason = f"trained runs_per_machine = {limit} runs"
                 if not reason and spec.max_hours and (time.time() - self.t0) / 3600 >= spec.max_hours:
                     reason = f"max_hours = {spec.max_hours} reached"
                 free = [s for s in slots if s not in running]
                 while free and not reason and not (limit and started >= limit):
-                    got = claim_next(self.store, self.cands, self.record, self.timeout_s, skip=done_here)
+                    spent = batch_spend(spec, self.store)[0] if spec.budget_gbp else 0.0
+                    got = claim_next(self.store, self.cands, self.record, self.timeout_s, skip=done_here,
+                                     fits=self._fits(spent))
                     if got is None:
-                        reason = "no runs left to claim"
+                        reason = self._why_nothing_claimed(done_here, spent)
                         break
                     cand, attempt = got
                     slot = free.pop(0)
@@ -850,7 +1034,9 @@ class BatchRunner:
                     a.record = self._run_record(a)
                     a.record.update(state="training", started=_iso(), slot=slot)
                     log(f"start {cand.key} (attempt {attempt}) on {slot}" + (" (resuming)" if resuming else "")
-                        + f"  [run {started}{'/' + str(limit) if limit else ''} on this machine]")
+                        + f"  [run {started}{'/' + str(limit) if limit else ''} on this machine; "
+                        + f"at most about {self.est_hours(cand):.1f} h"
+                        + (f", {self.hours_left():.1f} h left before the deadline]" if self.deadline else "]"))
                     self.publish()
                 if not running:
                     break
@@ -887,12 +1073,38 @@ class BatchRunner:
                 log(f"warning: could not refresh the claim of {a.cand.key}: {e}")
         self.publish()
 
+    def _stop_at_deadline(self, running: dict[str, Active], reason: str) -> str:
+        """The deadline came while runs were training (they were slower than estimated): stop them and give
+        them back, so another machine trains them from step 0, rather than lose them when the machine is cut off."""
+        n = len(running)
+        for a in running.values():
+            a.proc.terminate()
+        for slot, a in list(running.items()):
+            try:
+                a.proc.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                a.proc.kill()
+            try:
+                unclaim(self.store, a.cand.sweep, a.cand.run_id, a.attempt)
+            except StoreError as e:  # the claim then times out after claim_timeout_minutes instead
+                log(f"warning: could not give back {a.cand.key}: {e}")
+            a.record.update(state="given back", ended=_iso(), hours=round((time.time() - a.started) / 3600, 3))
+            log(f"{a.cand.key}: stopped at the deadline and given back for another machine")
+            del running[slot]
+        self.publish()
+        note = f"deadline_hours = {self.spec.deadline_hours:g} reached: stopped and gave back {n} unfinished runs"
+        return f"{reason}; {note}" if reason else note
+
     def finish_run(self, a: Active, state: str, retry: bool = False) -> None:
         """Upload a run that ended, mark it done in the store, and free its local disk space."""
         run_dir = a.cand.sweep_dir / a.cand.run_id
         st = _read_json(run_dir / "status.json")
         final = state if state in ENDED or state == "crashed" else "crashed"
         hours = (time.time() - a.started) / 3600
+        steps = st.get("step") or 0
+        if not retry and state in ENDED and a.tries == 1 and steps >= 1000:  # learn this GPU's real speed
+            self.observed_step_s.append(hours * 3600 / (steps * relative_step_cost(self._cfg(a.cand))))
+            self.summary["observed_step_s"] = [round(x, 3) for x in self.observed_step_s]
         log(f"{a.cand.key}: {state}" + (f" ({st.get('stop_reason')} at step {st.get('stop_step')})"
                                         if st.get("stop_reason") else "")
             + (f" after {hours:.1f} h" if hours >= 1 else f" after {hours * 60:.0f} min") + "; uploading")
@@ -938,6 +1150,19 @@ def preflight(spec: BatchSpec) -> list[str]:
         dstore = open_store(spec.data_from, spec.region)
         have = sorted({k.split("/")[0] for k in dstore.list("") if k.endswith("/meta.json")})
         lines.append(f"prepared datasets in {dstore.url}: {', '.join(have) or 'none yet (a machine will prepare it)'}")
+    if spec.deadline_hours:
+        start = float(os.environ.get("INSTAB_MACHINE_START") or time.time())
+        up, left = (time.time() - start) / 3600, spec.deadline_hours - (time.time() - start) / 3600
+        if left < 2:
+            raise StoreError(f"this machine started {up:.1f} h ago, so only {left:.1f} h are left before "
+                             f"deadline_hours = {spec.deadline_hours:g}: not enough for a run. Use a fresh machine.")
+        lines.append(f"deadline: this machine started {up:.1f} h ago; every run will be finished and uploaded by "
+                     f"{_iso(start + spec.deadline_hours * 3600)} (deadline_hours = {spec.deadline_hours:g})")
+    if spec.budget_gbp:
+        gbp, hours = batch_spend(spec, store)
+        if gbp >= spec.budget_gbp:
+            raise StoreError(f"the batch has already cost about £{gbp:.0f} of budget_gbp = £{spec.budget_gbp:g}")
+        lines.append(f"budget: about £{gbp:.0f} of £{spec.budget_gbp:g} spent so far")
     return lines
 
 

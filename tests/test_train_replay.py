@@ -51,6 +51,36 @@ def test_replay_is_bitwise_identical(tiny, extra):
     assert res.tensor_stat_compared > 0
 
 
+def test_rotary_tables_are_computed_on_cpu_whatever_the_weight_device(tiny, monkeypatch):
+    """Init computes the rotary tables on CPU; after a checkpoint load the weights are already on the GPU, and
+    CUDA's cos/sin differ from CPU's in the last bit. Recomputing there broke replay on an L4 (DECISIONS D17)."""
+    from instab.model import GPT
+    tr = Trainer(tiny(), run_dir=None, write=False)
+    devices, orig = [], GPT._rotary
+
+    def spy(self, *a, device=None, **k):
+        devices.append(torch.device(device))
+        return orig(self, *a, device=device, **k)
+    monkeypatch.setattr(GPT, "_rotary", spy)
+    before = tr.model.cos.clone(), tr.model.sin.clone()
+    tr.model.to("meta")  # stands in for "not CPU"
+    tr.model.restore_buffers()
+    assert devices == [torch.device("cpu")]
+    assert tr.model.cos.device.type == "meta"
+    tr.model.to_empty(device="cpu")
+    tr.model.restore_buffers()
+    assert torch.equal(tr.model.cos, before[0]) and torch.equal(tr.model.sin, before[1])
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
+def test_rotary_tables_survive_a_checkpoint_load_on_gpu(tiny):
+    tr = Trainer(tiny("runtime.device='cuda'"), run_dir=None, write=False)
+    before = tr.model.cos.clone(), tr.model.sin.clone()
+    tr.load_state_dict(tr.state_dict())
+    assert torch.equal(tr.model.cos, before[0]) and torch.equal(tr.model.sin, before[1])
+
+
 def test_dense_dump_covers_only_the_requested_window(tiny, tmp_path):
     rd, _ = _train(tiny(steps=20))
     out = tmp_path / "dense"

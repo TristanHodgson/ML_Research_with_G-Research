@@ -1,0 +1,101 @@
+# THE DATASET (PLAN.md Phase 1): every run we plan to train, on as many AWS machines as we can get.
+# configs/sweeps/dataset.toml (depth 8, about 290 runs) then configs/sweeps/transfer_d10.toml (depth 10, 14 runs).
+# This file lists EVERY batch setting, with an explanation.
+#
+# 1. On your laptop, see what it will do, what it costs and what is done already:
+#      python scripts/batch.py plan configs/batches/dataset.toml --profile research-edge
+# 2. On EVERY AWS GPU machine you can get (g6.xlarge, g6.2xlarge or g5.xlarge), run this ONE command, then
+#    log out (README: "Generate the dataset on AWS"):
+#      git clone https://github.com/TristanHodgson/ML_Research_with_G-Research.git instab && instab/scripts/aws_batch.sh configs/batches/dataset.toml
+#    Each machine trains the next runs nobody has trained, only starts a run it can finish within 23 h of
+#    booting, uploads every run as it ends, and shuts itself down. Start more machines whenever you get them.
+# 3. Follow it from anywhere (progress, every machine, money spent):
+#      python scripts/batch.py status configs/batches/dataset.toml --profile research-edge
+#
+# Any setting can be changed for one machine without editing this file:
+#      instab/scripts/aws_batch.sh configs/batches/dataset.toml only='^(A|Bdel)-' deadline_hours=20
+# For a new set of runs, copy this file and point `sweeps` at your own sweep spec(s) (configs/sweeps/).
+
+# Name of the batch: the machines' logs go to <upload_to>/_batches/<name>/. "" = the file name (dataset).
+name = ""
+
+# Which runs: sweep specs (relative to this file). Their runs are trained in this order (see `order`).
+sweeps = ["../sweeps/dataset.toml", "../sweeps/transfer_d10.toml"]
+
+# Only runs whose id matches this regular expression, e.g. "^A-" or "^(Bmargin|C)". "" = all of them.
+only = ""
+
+# Which runs come first. "listed" = in the order the sweep files list them. "by_seed" = in waves: every
+# seed-0 run of a sweep, then every seed-1 run, and so on, in a fixed shuffled order inside each wave. With
+# by_seed the first wave is a pilot of the whole sweep, and wherever the batch stops (money, machines), what
+# is done is a balanced sample of every family rather than the first families of the file.
+order = "by_seed"
+
+# How many runs ONE machine trains before it uploads everything and shuts down. 0 = keep going until no
+# runs are left, or until deadline_hours.
+runs_per_machine = 0
+
+# How many runs train at the same time on each GPU. 1 = one after another. A 50M model leaves a 24 GB GPU
+# partly idle, so 2 may give more runs per hour; measure it before relying on it (docs/BUDGET.md).
+runs_per_gpu = 1
+
+# Stop starting new runs after this many hours on the machine (runs already training finish). 0 = no limit.
+# deadline_hours is usually the better setting: it also accounts for how long the next run takes.
+max_hours = 0
+
+# Hard limit on a machine's life, in hours after it booted. Our machines are cut off at 24 h, and whatever
+# is not uploaded by then is lost. A machine only starts a run that it expects to finish AND upload before
+# this many hours (estimated from the step time measured on its GPU, with a 20% margin), and stops and
+# gives back any run still training at that point, for another machine to retrain. 0 = no deadline.
+deadline_hours = 23
+
+# Stop claiming runs once the batch's machines have cost this much in £ in total (all machines, from the
+# times they report, priced with instance_prices). Runs already training finish, so the overshoot is at
+# most one run per machine. 0 = no limit. `batch.py status` shows the spend so far.
+budget_gbp = 800
+
+# £ per hour of each EC2 instance type, for the budget and the spend shown by `status`. A type not listed
+# costs gbp_per_hour.
+instance_prices = { "g6.xlarge" = 0.79, "g6.2xlarge" = 0.95, "g5.xlarge" = 0.98 }
+
+# Where results go: each run to <upload_to>/<sweep>/<run_id>/, exactly as on the machine. An s3:// URL, or
+# a local folder (relative to the repo) to rehearse on a laptop (configs/batches/tiny_cpu.toml).
+upload_to = "s3://research-edge-t05-data-157970769766/runs"
+
+# Where prepared datasets are: <data_from>/<dataset>/ (README step 4 uploads them there). A dataset that
+# is missing is prepared by the first machine that needs it and uploaded for the others. "" = the machine
+# must already have it.
+data_from = "s3://research-edge-t05-data-157970769766/data"
+
+# AWS region of the bucket. "" = the AWS CLI's default.
+region = "eu-west-2"
+
+# Upload the full snapshots too (checkpoints and, for failed runs, dense dumps: about 1.2-6 GB more per
+# run, about 1 TB for the whole dataset). They are what analysis/plot_updates.py and replay use.
+# false = telemetry, config and logs only.
+upload_snapshots = true
+
+# While a run trains, upload its telemetry this often (minutes), so analysis/plot_run.py can follow it.
+# 0 = upload only when the run ends.
+sync_every_minutes = 15
+
+# Before the first run, check that training is bitwise deterministic on this GPU type
+# (scripts/check_determinism.py with this many steps, about 0.5 h on an A10G). It runs once per GPU type and
+# code commit: later machines read the stored result. If it fails, every machine of that GPU type stops. It
+# also measures the step time that the deadline estimates start from. 0 = skip.
+determinism_check_steps = 120
+
+# Shut the machine down when the batch ends (also after an error). Only on EC2: a laptop is never shut down.
+# false = leave it on (e.g. to look around afterwards). The EC2 instance's "shutdown behaviour" decides
+# whether that stops it (default: the disk survives) or terminates it.
+shutdown = true
+
+# A machine refreshes its claims every 5 minutes. A claim not refreshed for this long belongs to a machine
+# that died, and its run is given to the next machine that asks (it restarts from step 0).
+claim_timeout_minutes = 60
+
+# Seconds per training step of configs/base.toml and £ per machine-hour, for the estimates printed by
+# `batch.py plan`, and the starting step time on a machine that skips the determinism check.
+# 2.94 s/step was measured on an A10G (AWS g5.xlarge) (docs/BUDGET.md); £0.98/h is the dearest of our types.
+seconds_per_step = 2.94
+gbp_per_hour = 0.98
